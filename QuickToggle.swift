@@ -3,6 +3,7 @@ import ApplicationServices
 import Carbon.HIToolbox
 import Darwin
 import Foundation
+import Security
 import ServiceManagement
 import UniformTypeIdentifiers
 
@@ -16,15 +17,98 @@ private struct TargetApplication: Codable, Equatable {
     let path: String
 }
 
+private enum UURemoteInput {
+    static let bundleIdentifier = "com.netease.uuremote"
+
+    static func isVerifiedApplication(_ url: URL) -> Bool {
+        guard url.isFileURL, url.pathExtension.lowercased() == "app",
+              Bundle(url: url)?.bundleIdentifier == bundleIdentifier else { return false }
+        let signingRequirement = #"anchor apple generic and identifier "com.netease.uuremote" and certificate leaf[subject.OU] = "PU9BNSBJW7""#
+        var requirement: SecRequirement?
+        var code: SecStaticCode?
+        guard SecRequirementCreateWithString(signingRequirement as CFString, [], &requirement) == errSecSuccess,
+              let requirement,
+              SecStaticCodeCreateWithPath(url as CFURL, [], &code) == errSecSuccess,
+              let code else { return false }
+        return SecStaticCodeCheckValidity(code, [], requirement) == errSecSuccess
+    }
+
+    static func selectSingleOpenScreen(processIdentifier: pid_t) -> Bool {
+        let deadline = DispatchTime.now() + 0.3
+        var unreadable = false
+        func attribute(_ key: String, of element: AXUIElement) -> CFTypeRef? {
+            guard !unreadable, DispatchTime.now() < deadline else { return nil }
+            _ = AXUIElementSetMessagingTimeout(element, 0.12)
+            var value: CFTypeRef?
+            switch AXUIElementCopyAttributeValue(element, key as CFString, &value) {
+            case .success: return value
+            case .attributeUnsupported, .noValue: return nil
+            default:
+                unreadable = true
+                return nil
+            }
+        }
+
+        func perform(_ action: String, on element: AXUIElement) -> AXError {
+            _ = AXUIElementSetMessagingTimeout(element, 0.12)
+            return AXUIElementPerformAction(element, action as CFString)
+        }
+
+        func children(of element: AXUIElement) -> [AXUIElement]? {
+            guard let children = attribute(kAXChildrenAttribute, of: element) as? [AXUIElement],
+                  children.count <= 64 else { return nil }
+            return children
+        }
+
+        let application = AXUIElementCreateApplication(processIdentifier)
+        guard let menuBarValue = attribute(kAXMenuBarAttribute, of: application),
+              CFGetTypeID(menuBarValue) == AXUIElementGetTypeID() else { return false }
+        // The type ID check is required before unwrapping this CFTypeRef.
+        let menuBar = unsafeBitCast(menuBarValue, to: AXUIElement.self)
+        let windowTitles: Set<String> = ["Window", "窗口", "視窗"]
+        let windowMenus = children(of: menuBar)?.filter {
+            windowTitles.contains(attribute(kAXTitleAttribute, of: $0) as? String ?? "")
+        }
+        guard let windowMenus, windowMenus.count == 1, let windowMenu = windowMenus.first,
+              !unreadable, DispatchTime.now() < deadline else { return false }
+
+        // UU populates the live-screen commands when the Window menu opens.
+        var selected = false
+        defer {
+            if !selected { _ = perform(kAXCancelAction, on: windowMenu) }
+        }
+        _ = perform(kAXPressAction, on: windowMenu)
+        guard let submenus = children(of: windowMenu), submenus.count == 1,
+              let submenu = submenus.first,
+              attribute(kAXRoleAttribute, of: submenu) as? String == kAXMenuRole,
+              let items = children(of: submenu) else { return false }
+
+        let screens = items.filter { item in
+            attribute(kAXIdentifierAttribute, of: item) as? String == "clickDeviceScreenMenuItemWithItem:"
+        }
+        guard screens.count == 1, let screen = screens.first,
+              attribute(kAXRoleAttribute, of: screen) as? String == kAXMenuItemRole,
+              attribute(kAXEnabledAttribute, of: screen) as? Bool == true,
+              !unreadable, DispatchTime.now() < deadline else { return false }
+        selected = perform(kAXPressAction, on: screen) == .success
+        return selected
+    }
+
+}
+
 private struct AppBinding: Codable, Equatable {
     let id: UUID
     var target: TargetApplication
     var shortcut: Shortcut?
     var launchIfNeeded: Bool
+
+    var switchesUURemoteInput: Bool {
+        target.bundleIdentifier == UURemoteInput.bundleIdentifier && !launchIfNeeded
+    }
 }
 
 private func shortcutIsUsed(_ shortcut: Shortcut, in bindings: [AppBinding], excluding id: UUID) -> Bool {
-    bindings.contains { $0.id != id && $0.shortcut?.matchesKey(shortcut) == true }
+    bindings.contains { $0.id != id && $0.shortcut?.overlaps(shortcut) == true }
 }
 
 private let fnModifierMask = UInt32(NSEvent.ModifierFlags.function.rawValue)
@@ -88,21 +172,66 @@ private enum SystemKeyboardOverlap {
     }
 }
 
+private enum ShiftSide: String, Codable {
+    case left, right
+
+    var symbol: String { self == .left ? "左⇧" : "右⇧" }
+
+    static func from(rawFlags: UInt64) -> Self? {
+        guard rawFlags & CGEventFlags.maskShift.rawValue != 0 else { return nil }
+        // IOKit IOLLEvent.h: NX_DEVICELSHIFTKEYMASK and NX_DEVICERSHIFTKEYMASK.
+        switch rawFlags & 0x06 {
+        case 0x02: return .left
+        case 0x04: return .right
+        default: return nil
+        }
+    }
+}
+
 private struct Shortcut: Codable, Equatable {
     let keyCode: UInt32
     let modifiers: UInt32
     let label: String
+    let shiftSide: ShiftSide?
+
+    init(keyCode: UInt32, modifiers: UInt32, label: String, shiftSide: ShiftSide? = nil) {
+        self.keyCode = keyCode
+        self.modifiers = modifiers
+        self.label = label
+        self.shiftSide = shiftSide
+    }
 
     func matchesKey(_ other: Shortcut) -> Bool {
-        keyCode == other.keyCode && modifiers == other.modifiers
+        keyCode == other.keyCode && modifiers == other.modifiers && shiftSide == other.shiftSide
     }
+
+    func overlaps(_ other: Shortcut) -> Bool {
+        keyCode == other.keyCode && modifiers == other.modifiers
+            && (shiftSide == nil || other.shiftSide == nil || shiftSide == other.shiftSide)
+    }
+
+    func matchesTapEvent(keyCode: UInt32, modifiers: UInt32, side: ShiftSide?) -> Bool {
+        self.keyCode == keyCode && self.modifiers == modifiers && shiftSide == side
+    }
+
+    func recordingShiftSide(rawFlags: UInt64) -> Shortcut {
+        guard shiftSide == nil, modifiers & UInt32(shiftKey) != 0,
+              let side = ShiftSide.from(rawFlags: rawFlags) else { return self }
+        return Shortcut(keyCode: keyCode, modifiers: modifiers, label: label, shiftSide: side)
+    }
+
+    var usesEventTap: Bool { usesFunctionModifier || shiftSide != nil }
+    var canRegisterWithEventTap: Bool {
+        (isFunctionDigit && shiftSide == nil) || (shiftSide != nil && validationError == nil)
+    }
+    var eventTapName: String { shiftSide == nil ? "fn/🌐" : "左右 Shift" }
 
     var displayName: String {
         var result = ""
         if modifiers & fnModifierMask != 0 { result += "fn" }
         if modifiers & UInt32(controlKey) != 0 { result += "⌃" }
         if modifiers & UInt32(optionKey) != 0 { result += "⌥" }
-        if modifiers & UInt32(shiftKey) != 0 { result += "⇧" }
+        if modifiers & UInt32(shiftKey) != 0 { result += shiftSide?.symbol ?? "⇧" }
         if modifiers & UInt32(cmdKey) != 0 { result += "⌘" }
         return result + label
     }
@@ -125,6 +254,9 @@ private struct Shortcut: Codable, Equatable {
     }
 
     private func validationError(minimumModifierCount: Int) -> String? {
+        if shiftSide != nil, modifiers & UInt32(shiftKey) == 0 {
+            return "左右 Shift 只适用于包含 Shift 的组合键。"
+        }
         let count = modifierCount
         guard count >= minimumModifierCount else {
             return minimumModifierCount == 1
@@ -154,6 +286,7 @@ private struct Shortcut: Codable, Equatable {
 
     var riskWarning: String? {
         if let warning = SystemKeyboardOverlap.warning(for: self) { return warning }
+        if shiftSide != nil { return "macOS 无法检测所有与其他软件的左右 Shift 快捷键冲突。" }
         if modifiers == UInt32(cmdKey), Self.numberKeyCodes.contains(keyCode) {
             return "⌘ + 数字在部分应用中用于切换标签页；已保存，但 macOS 无法检测所有非独占冲突。"
         }
@@ -183,20 +316,28 @@ private struct Shortcut: Codable, Equatable {
         return false
     }
 
-    static func from(event: NSEvent) -> Shortcut? {
-        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+    static func eventModifiers(rawFlags: UInt64) -> UInt32 {
+        let flags = NSEvent.ModifierFlags(rawValue: UInt(rawFlags)).intersection(.deviceIndependentFlagsMask)
         var modifiers: UInt32 = 0
         if flags.contains(.function) { modifiers |= fnModifierMask }
         if flags.contains(.command) { modifiers |= UInt32(cmdKey) }
         if flags.contains(.option) { modifiers |= UInt32(optionKey) }
         if flags.contains(.shift) { modifiers |= UInt32(shiftKey) }
         if flags.contains(.control) { modifiers |= UInt32(controlKey) }
+        return modifiers
+    }
 
+    static func from(event: NSEvent) -> Shortcut? {
+        from(event: event, rawFlags: UInt64(event.modifierFlags.rawValue))
+    }
+
+    static func from(event: NSEvent, rawFlags: UInt64) -> Shortcut? {
         let keyCode = UInt32(event.keyCode)
         guard supportedKeyCodes.contains(keyCode) else { return nil }
         let label = keyLabels[keyCode] ?? event.charactersIgnoringModifiers?.uppercased()
         guard let label, !label.isEmpty else { return nil }
-        return Shortcut(keyCode: keyCode, modifiers: modifiers, label: label)
+        return Shortcut(keyCode: keyCode, modifiers: eventModifiers(rawFlags: rawFlags), label: label,
+            shiftSide: ShiftSide.from(rawFlags: rawFlags))
     }
 
     private static let supportedKeyCodes = Set([
@@ -284,6 +425,31 @@ private enum ShortcutConflictKnowledgeBase {
     }
 }
 
+private enum SettingsSyncProvider: String, CaseIterable {
+    case iCloudDrive, googleDrive
+
+    var title: String {
+        switch self {
+        case .iCloudDrive: return "iCloud Drive"
+        case .googleDrive: return "Google 云盘"
+        }
+    }
+
+    var filePickerHelp: String {
+        switch self {
+        case .iCloudDrive: return "在访达的 iCloud Drive 中选择两台 Mac 共用的文件。"
+        case .googleDrive: return "选择 Google Drive 桌面版在访达中提供的文件夹。两台 Mac 使用同一个同步文件。"
+        }
+    }
+
+    var unavailableMessage: String {
+        switch self {
+        case .iCloudDrive: return "无法访问同步文件。请在访达确认 iCloud Drive 已启用，文件已下载且可读写。"
+        case .googleDrive: return "无法访问同步文件。请确认 Google Drive 桌面版已登录，文件在访达中可打开且可读写。"
+        }
+    }
+}
+
 private final class PreferenceStore {
     private enum Key {
         static let bindings = "quickToggle.bindings"
@@ -324,6 +490,24 @@ private final class PreferenceStore {
 
     func saveBindings(_ bindings: [AppBinding]) {
         encode(bindings, forKey: Key.bindings)
+    }
+
+    func rememberedSyncFile(for provider: SettingsSyncProvider) throws -> URL? {
+        guard let data = defaults.data(forKey: syncFileKey(for: provider)) else { return nil }
+        var isStale = false
+        let url = try URL(resolvingBookmarkData: data, options: [.withoutUI, .withoutMounting],
+            relativeTo: nil, bookmarkDataIsStale: &isStale)
+        guard !isStale, url.isFileURL else { throw ConfigurationExchange.SyncError.staleLocation }
+        return url
+    }
+
+    func rememberSyncFile(_ url: URL, for provider: SettingsSyncProvider) throws {
+        let data = try url.bookmarkData(options: .minimalBookmark, includingResourceValuesForKeys: nil, relativeTo: nil)
+        defaults.set(data, forKey: syncFileKey(for: provider))
+    }
+
+    private func syncFileKey(for provider: SettingsSyncProvider) -> String {
+        "quickToggle.syncFileBookmark.\(provider.rawValue)"
     }
 
     var themeIdentifier: String {
@@ -599,21 +783,21 @@ private enum VisualPalette {
         }
         NSGraphicsContext.saveGraphicsState()
         shape.addClip()
-        NSColor.controlBackgroundColor.withAlphaComponent(dark ? 0.24 : 0.36).setFill()
+        NSColor.controlBackgroundColor.withAlphaComponent(dark ? (elevated ? 0.28 : 0.20) : (elevated ? 0.42 : 0.32)).setFill()
         shape.fill()
-        NSColor.white.withAlphaComponent(controlOpacity * (dark ? 0.4 : 1.4)).setFill()
+        NSColor.white.withAlphaComponent(controlOpacity * (dark ? 0.48 : 1.55)).setFill()
         shape.fill()
         let palette = colors(dark)
-        palette.surfaceTint.withAlphaComponent(palette.surfaceOpacity * (ThemeCatalog.isDefault ? 0.22 : 0.75)).setFill()
+        palette.surfaceTint.withAlphaComponent(palette.surfaceOpacity * (ThemeCatalog.isDefault ? 0.25 : 0.72)).setFill()
         shape.fill()
-        NSGradient(colors: [.white.withAlphaComponent(dark ? 0.13 : 0.36),
-                            primaryLight(dark).withAlphaComponent(dark ? 0.065 : 0.035), .clear])?
-            .draw(in: rect, angle: -45)
+        NSGradient(colorsAndLocations:
+            (.white.withAlphaComponent(dark ? 0.16 : 0.46), 0.0),
+            (primaryLight(dark).withAlphaComponent(dark ? 0.08 : 0.05), 0.36),
+            (.clear, 0.70),
+            (.white.withAlphaComponent(dark ? 0.05 : 0.16), 1.0)
+        )?.draw(in: rect, angle: -45)
         NSGraphicsContext.restoreGraphicsState()
-        // The source uses a restrained edge over one system blur layer.
-        foreground(dark).withAlphaComponent(elevated ? lineOpacity : lineOpacity * (dark ? 0.78 : 0.47)).setStroke()
-        shape.lineWidth = 0.7
-        shape.stroke()
+        TokenMonitorPalette.drawSpecularRim(in: rect.insetBy(dx: 0.5, dy: 0.5), radius: radius, dark: dark, prominent: elevated)
     }
 
     static func isDark(_ appearance: NSAppearance) -> Bool {
@@ -682,8 +866,8 @@ private final class WindowScrimView: NSView {
             return
         }
         // FixedVisualPalette.windowScrim is the contrast anchor for a content-
-        // heavy window; gradients retain the original palette relationships.
-        VisualPalette.color(dark ? 0x13141A : 0xF4F5F9, alpha: dark ? 0.96 : 0.98).setFill()
+        // heavy window; calibrate translucency so Liquid Glass depth breathes through.
+        VisualPalette.color(dark ? 0x13141A : 0xF4F5F9, alpha: dark ? 0.66 : 0.76).setFill()
         bounds.fill()
         let strength = 0.7 + VisualPalette.glassOpacity * 0.3
         let span = max(bounds.width, bounds.height, 1)
@@ -692,6 +876,8 @@ private final class WindowScrimView: NSView {
         let highlight = VisualPalette.highlight(dark)
         NSGraphicsContext.saveGraphicsState()
         NSBezierPath(rect: bounds).addClip()
+        NSGradient(colors: [.white.withAlphaComponent(dark ? 0.075 : 0.24), .clear])?
+            .draw(in: NSRect(x: 0, y: bounds.height - min(bounds.height * 0.28, 120), width: bounds.width, height: min(bounds.height * 0.28, 120)), angle: -90)
         if ThemeCatalog.isDefault {
             for (color, center, radius) in [
                 (primary.withAlphaComponent(dark ? 0.14 : 0.10), NSPoint(x: 0, y: bounds.height), bounds.width * 0.8),
@@ -719,6 +905,90 @@ private final class WindowScrimView: NSView {
         NSGradient(colorsAndLocations: (.white.withAlphaComponent(dark ? 0.08 : 0.20), 0),
                    (.clear, 0.42), (.white.withAlphaComponent(dark ? 0.015 : 0.055), 1))?.draw(in: bounds, angle: -45)
         NSGraphicsContext.restoreGraphicsState()
+    }
+}
+
+/// Hosts window content inside macOS 26+ NSGlassEffectView when Liquid Glass is
+/// active, falling back to NSVisualEffectView on macOS 13–15 and opaque modes.
+private final class LiquidBackdropContainerView: NSView {
+    let contentHostView = NSView()
+    let scrimView = WindowScrimView(frame: .zero)
+    private var glassBackingView: NSView?
+    private let legacyEffectView = NSVisualEffectView()
+    private let legacyMaterial: NSVisualEffectView.Material
+    private let cornerRadius: CGFloat
+    private var displayOptionsObserver: NSObjectProtocol?
+
+    init(frame frameRect: NSRect, cornerRadius: CGFloat, legacyMaterial: NSVisualEffectView.Material) {
+        self.cornerRadius = cornerRadius
+        self.legacyMaterial = legacyMaterial
+        super.init(frame: frameRect)
+        autoresizingMask = [.width, .height]
+        contentHostView.frame = bounds
+        contentHostView.autoresizingMask = [.width, .height]
+        scrimView.frame = bounds
+        scrimView.autoresizingMask = [.width, .height]
+        contentHostView.addSubview(scrimView)
+
+        if let glass = NativeLiquidGlass.makeView(frame: bounds, cornerRadius: cornerRadius, contentView: contentHostView) {
+            glass.autoresizingMask = [.width, .height]
+            addSubview(glass)
+            glassBackingView = glass
+        } else {
+            legacyEffectView.frame = bounds
+            legacyEffectView.autoresizingMask = [.width, .height]
+            legacyEffectView.material = legacyMaterial
+            legacyEffectView.blendingMode = .behindWindow
+            legacyEffectView.state = .active
+            addSubview(legacyEffectView)
+            addSubview(contentHostView)
+        }
+        displayOptionsObserver = observeAccessibilityDisplayOptions { [weak self] in
+            self?.updateBackdrop()
+        }
+        updateBackdrop()
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    deinit {
+        if let displayOptionsObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(displayOptionsObserver)
+        }
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateBackdrop()
+    }
+
+    func updateBackdrop() {
+        let reduced = VisualPalette.opaqueSurface()
+        let dark = VisualPalette.isDark(effectiveAppearance)
+        if let glass = glassBackingView {
+            glass.isHidden = reduced
+            if !reduced {
+                NativeLiquidGlass.setTintColor(
+                    VisualPalette.color(dark ? 0x181B24 : 0xF4F6FA, alpha: dark ? 0.14 : 0.20),
+                    on: glass
+                )
+            }
+            if reduced {
+                if contentHostView.superview !== self {
+                    NativeLiquidGlass.setContentView(nil, on: glass)
+                    contentHostView.frame = bounds
+                    addSubview(contentHostView)
+                }
+            } else if NativeLiquidGlass.contentView(of: glass) !== contentHostView {
+                contentHostView.removeFromSuperview()
+                contentHostView.frame = glass.bounds
+                NativeLiquidGlass.setContentView(contentHostView, on: glass)
+            }
+        } else {
+            legacyEffectView.state = reduced ? .inactive : .active
+            legacyEffectView.material = reduced ? .contentBackground : legacyMaterial
+        }
+        scrimView.updateColors()
     }
 }
 
@@ -757,8 +1027,8 @@ private class GlassActionButton: NSButton {
     override func draw(_ dirtyRect: NSRect) {
         let dark = VisualPalette.isDark(effectiveAppearance)
         let rect = bounds.insetBy(dx: 1, dy: 1)
-        VisualPalette.drawSurface(in: rect, radius: 7, dark: dark, elevated: emphasized)
-        let shape = NSBezierPath(roundedRect: rect, xRadius: 7, yRadius: 7)
+        VisualPalette.drawSurface(in: rect, radius: 9, dark: dark, elevated: emphasized)
+        let shape = NSBezierPath(roundedRect: rect, xRadius: 9, yRadius: 9)
         if emphasized && isEnabled {
             VisualPalette.selectionFill(dark).setFill()
             shape.fill()
@@ -800,7 +1070,7 @@ private class GlassActionButton: NSButton {
                                           width: labelWidth, height: textHeight), withAttributes: attributes)
     }
     override func drawFocusRingMask() {
-        NSBezierPath(roundedRect: bounds.insetBy(dx: 1, dy: 1), xRadius: 7, yRadius: 7).fill()
+        NSBezierPath(roundedRect: bounds.insetBy(dx: 1, dy: 1), xRadius: 9, yRadius: 9).fill()
     }
     override var focusRingMaskBounds: NSRect { bounds }
 }
@@ -1025,7 +1295,7 @@ private enum OccupiedHotKeys {
     }
 
     static func owner(of shortcut: Shortcut, in entries: [OccupiedHotKeyEntry]) -> String? {
-        entries.first { $0.shortcut.matchesKey(shortcut) }?.name
+        entries.first { $0.shortcut.overlaps(shortcut) }?.name
     }
 }
 
@@ -1200,6 +1470,7 @@ private enum ShortcutProbe {
 
 private enum ConfigurationExchange {
     static let formatVersion = 1
+    private static let syncSizeLimit = 1_048_576
 
     struct Payload: Codable, Equatable {
         var formatVersion: Int
@@ -1265,6 +1536,182 @@ private enum ConfigurationExchange {
             }
         }
         return (importable, missing)
+    }
+
+    struct SharedSettings: Codable, Equatable {
+        struct Binding: Codable, Equatable {
+            let bundleIdentifier: String
+            let shortcut: Shortcut?
+            let launchIfNeeded: Bool
+
+            init(_ binding: AppBinding) {
+                bundleIdentifier = binding.target.bundleIdentifier
+                shortcut = binding.shortcut
+                launchIfNeeded = binding.launchIfNeeded
+            }
+        }
+
+        let bindings: [Binding]
+        let settingsShortcut: Shortcut
+        let launchIfNeeded: Bool
+        let themeIdentifier: String
+        let applicationLayout: String
+
+        var isValid: Bool {
+            let identifiers = bindings.map(\.bundleIdentifier)
+            let validIdentifiers = identifiers.allSatisfy { identifier in
+                !identifier.isEmpty && identifier.allSatisfy {
+                    $0.isASCII && ($0.isLetter || $0.isNumber || ".-_".contains($0))
+                }
+            }
+            return Set(identifiers).count == identifiers.count
+                && validIdentifiers
+                && settingsShortcut.settingsValidationError == nil
+                && bindings.allSatisfy { $0.shortcut?.validationError == nil }
+        }
+
+        func preservingFileOnlyBindings(from file: Self) -> Self {
+            let localByID = Dictionary(bindings.map { ($0.bundleIdentifier, $0) }, uniquingKeysWith: { first, _ in first })
+            let fileIDs = Set(file.bindings.map(\.bundleIdentifier))
+            return Self(
+                bindings: file.bindings.map { localByID[$0.bundleIdentifier] ?? $0 }
+                    + bindings.filter { !fileIDs.contains($0.bundleIdentifier) },
+                settingsShortcut: settingsShortcut,
+                launchIfNeeded: launchIfNeeded,
+                themeIdentifier: themeIdentifier,
+                applicationLayout: applicationLayout
+            )
+        }
+
+        func hasSamePreferences(as other: Self) -> Bool {
+            settingsShortcut.matchesKey(other.settingsShortcut)
+                && launchIfNeeded == other.launchIfNeeded
+                && themeIdentifier == other.themeIdentifier
+                && applicationLayout == other.applicationLayout
+        }
+
+        func mergeBindings(
+            into local: [AppBinding],
+            occupied: [OccupiedHotKeyEntry] = [],
+            localSettingsShortcut: Shortcut? = nil,
+            resolve: (String, TargetApplication?) -> TargetApplication?
+        ) -> (bindings: [AppBinding], changed: Int, missing: [String], blockedShortcuts: Int) {
+            var merged = local
+            var changed = 0
+            var missing: [String] = []
+            var blockedShortcuts = 0
+            let incomingIDs = Set(bindings.map(\.bundleIdentifier))
+            let localOnlyShortcuts = local
+                .filter { !incomingIDs.contains($0.target.bundleIdentifier) }
+                .compactMap(\.shortcut)
+            for item in bindings {
+                let index = merged.firstIndex { $0.target.bundleIdentifier == item.bundleIdentifier }
+                let existing = index.map { merged[$0] }
+                guard let target = resolve(item.bundleIdentifier, existing?.target) else {
+                    missing.append(item.bundleIdentifier)
+                    continue
+                }
+                var shortcut = item.shortcut
+                if let candidate = shortcut, existing?.shortcut?.matchesKey(candidate) != true,
+                   localSettingsShortcut?.overlaps(candidate) == true
+                    || localOnlyShortcuts.contains(where: { $0.overlaps(candidate) })
+                    || OccupiedHotKeys.owner(of: candidate, in: occupied) != nil {
+                    shortcut = existing?.shortcut
+                    blockedShortcuts += 1
+                }
+                let binding = AppBinding(id: existing?.id ?? UUID(), target: target,
+                    shortcut: shortcut, launchIfNeeded: item.launchIfNeeded)
+                guard existing != binding else { continue }
+                if let index {
+                    merged[index] = binding
+                } else {
+                    merged.append(binding)
+                }
+                changed += 1
+            }
+            return (merged, changed, missing, blockedShortcuts)
+        }
+    }
+
+    struct SyncDocument: Codable, Equatable {
+        var formatVersion = 1
+        var revision = UUID()
+        var updatedAt = Date()
+        let settings: SharedSettings
+    }
+
+    enum SyncError: LocalizedError {
+        case invalidSettings, invalidDocument, tooLarge, alreadyExists, newerRevision, conflict, staleLocation
+
+        var errorDescription: String? {
+            switch self {
+            case .invalidSettings: return "当前设置含有重复应用或无效快捷键，请整理后重试。"
+            case .invalidDocument: return "所选文件不是有效的 AiGoodChange 同步文件。"
+            case .tooLarge: return "同步文件超过 1 MiB，无法读取或写入。"
+            case .alreadyExists: return "所选文件已存在。更新现有文件请使用「上传本机设置」。"
+            case .newerRevision: return "同步文件已变更。请重新选择文件并确认最新版本。"
+            case .conflict: return "云盘报告文件版本冲突。请先在访达解决冲突，再同步。"
+            case .staleLocation: return "之前连接的同步文件位置已失效，请重新选择。"
+            }
+        }
+    }
+
+    static func readSyncDocument(at url: URL) throws -> SyncDocument {
+        let coordinator = NSFileCoordinator(filePresenter: nil)
+        var coordinationError: NSError?
+        var result: Result<SyncDocument, Error> = .failure(SyncError.invalidDocument)
+        coordinator.coordinate(readingItemAt: url, options: [], error: &coordinationError) { coordinatedURL in
+            result = Result { try loadSyncDocument(at: coordinatedURL) }
+        }
+        if let coordinationError { throw coordinationError }
+        return try result.get()
+    }
+
+    static func writeSyncDocument(_ document: SyncDocument, to url: URL, replacing expected: SyncDocument?) throws {
+        guard document.settings.isValid else { throw SyncError.invalidSettings }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        let data = try encoder.encode(document)
+        guard data.count <= syncSizeLimit else { throw SyncError.tooLarge }
+        let coordinator = NSFileCoordinator(filePresenter: nil)
+        var coordinationError: NSError?
+        var result: Result<Void, Error> = .failure(SyncError.invalidDocument)
+        coordinator.coordinate(writingItemAt: url, options: expected == nil ? [] : .forReplacing,
+            error: &coordinationError) { coordinatedURL in
+            result = Result {
+                if let expected {
+                    guard try loadSyncDocument(at: coordinatedURL) == expected else {
+                        throw SyncError.newerRevision
+                    }
+                    try data.write(to: coordinatedURL, options: .atomic)
+                } else {
+                    guard !FileManager.default.fileExists(atPath: coordinatedURL.path) else {
+                        throw SyncError.alreadyExists
+                    }
+                    try data.write(to: coordinatedURL, options: .withoutOverwriting)
+                }
+            }
+        }
+        if let coordinationError { throw coordinationError }
+        try result.get()
+    }
+
+    private static func loadSyncDocument(at url: URL) throws -> SyncDocument {
+        if NSFileVersion.unresolvedConflictVersionsOfItem(at: url)?.isEmpty == false {
+            throw SyncError.conflict
+        }
+        let values = try url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+        guard values.isRegularFile == true, let fileSize = values.fileSize else {
+            throw SyncError.invalidDocument
+        }
+        guard fileSize <= syncSizeLimit else { throw SyncError.tooLarge }
+        let data = try Data(contentsOf: url)
+        guard data.count <= syncSizeLimit else { throw SyncError.tooLarge }
+        guard let document = try? JSONDecoder().decode(SyncDocument.self, from: data),
+              document.formatVersion == 1, document.settings.isValid else {
+            throw SyncError.invalidDocument
+        }
+        return document
     }
 }
 
@@ -1856,7 +2303,7 @@ private enum HotKeyFailure: Error, Equatable {
     case failed
 }
 
-private enum FunctionEventTapState: Equatable {
+private enum HotKeyEventTapState: Equatable {
     case idle
     case active
     case permissionDenied
@@ -1864,32 +2311,32 @@ private enum FunctionEventTapState: Equatable {
     case disabled
 }
 
-private func functionEventTapCallback(
+private func hotKeyEventTapCallback(
     _ proxy: CGEventTapProxy,
     _ type: CGEventType,
     _ event: CGEvent,
     _ userData: UnsafeMutableRawPointer?
 ) -> Unmanaged<CGEvent>? {
     guard let userData else { return Unmanaged.passUnretained(event) }
-    let center = Unmanaged<FunctionHotKeyCenter>.fromOpaque(userData).takeUnretainedValue()
+    let center = Unmanaged<EventTapHotKeyCenter>.fromOpaque(userData).takeUnretainedValue()
     return center.handle(type: type, event: event) ? nil : Unmanaged.passUnretained(event)
 }
 
-private final class FunctionHotKeyCenter {
+private final class EventTapHotKeyCenter {
     struct Entry {
         let shortcut: Shortcut
         let onKeyDown: () -> Void
         let onKeyUp: () -> Void
     }
 
-    static let shared = FunctionHotKeyCenter()
+    static let shared = EventTapHotKeyCenter()
 
     private var eventTap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
     private var entries: [UUID: Entry] = [:]
     private var pressedTokensByKeyCode: [UInt32: Set<UUID>] = [:]
     private var recordingKeyCodes: Set<UInt32> = []
-    private(set) var state: FunctionEventTapState = .idle
+    private(set) var state: HotKeyEventTapState = .idle
 
     var activeRegistrationCount: Int { entries.count }
 
@@ -1903,22 +2350,16 @@ private final class FunctionHotKeyCenter {
         stopTapIfUnused()
     }
 
-    static func hasExactFunctionModifier(_ flags: CGEventFlags) -> Bool {
-        guard flags.contains(.maskSecondaryFn) else { return false }
-        let otherModifiers: CGEventFlags = [.maskCommand, .maskControl, .maskAlternate, .maskShift]
-        return flags.intersection(otherModifiers).isEmpty
-    }
-
     func register(
         _ shortcut: Shortcut,
         onKeyDown: @escaping () -> Void,
         onKeyUp: @escaping () -> Void
     ) -> Result<UUID, HotKeyFailure> {
-        guard shortcut.isFunctionDigit else { return .failure(.failed) }
-        if entries.values.contains(where: { $0.shortcut.matchesKey(shortcut) }) {
+        guard shortcut.canRegisterWithEventTap else { return .failure(.failed) }
+        if entries.values.contains(where: { $0.shortcut.overlaps(shortcut) }) {
             return .failure(.occupied)
         }
-        switch ensureTap(requestPermission: true) {
+        switch ensureTap(requestPermission: shortcut.isFunctionDigit) {
         case .failure(let error): return .failure(error)
         case .success: break
         }
@@ -1928,8 +2369,8 @@ private final class FunctionHotKeyCenter {
     }
 
     func probe(_ shortcut: Shortcut) -> Result<Void, HotKeyFailure> {
-        guard shortcut.isFunctionDigit else { return .failure(.failed) }
-        if entries.values.contains(where: { $0.shortcut.matchesKey(shortcut) }) {
+        guard shortcut.canRegisterWithEventTap else { return .failure(.failed) }
+        if entries.values.contains(where: { $0.shortcut.overlaps(shortcut) }) {
             return .failure(.occupied)
         }
         let result = ensureTap(requestPermission: true)
@@ -1952,23 +2393,23 @@ private final class FunctionHotKeyCenter {
     func diagnosticDescription(configuredCount: Int) -> String {
         if configuredCount == 0 {
             switch state {
-            case .permissionDenied: return "Fn 通道失败：辅助功能未授权"
-            case .unavailable: return "Fn 通道失败：事件监听不可用"
-            case .disabled: return "Fn 通道失败：事件监听已停用"
-            case .idle, .active: return "Fn 通道未使用"
+            case .permissionDenied: return "事件热键通道失败：辅助功能未授权"
+            case .unavailable: return "事件热键通道失败：事件监听不可用"
+            case .disabled: return "事件热键通道失败：事件监听已停用"
+            case .idle, .active: return "事件热键通道未使用"
             }
         }
         switch state {
         case .active:
-            return "Fn 通道 \(activeRegistrationCount)/\(configuredCount) 已监听"
+            return "事件热键通道 \(activeRegistrationCount)/\(configuredCount) 已监听"
         case .permissionDenied:
-            return "Fn 通道失败：辅助功能未授权"
+            return "事件热键通道失败：辅助功能未授权"
         case .unavailable:
-            return "Fn 通道失败：事件监听不可用"
+            return "事件热键通道失败：事件监听不可用"
         case .disabled:
-            return "Fn 通道失败：事件监听已停用"
+            return "事件热键通道失败：事件监听已停用"
         case .idle:
-            return "Fn 通道待启用"
+            return "事件热键通道待启用"
         }
     }
 
@@ -1997,8 +2438,12 @@ private final class FunctionHotKeyCenter {
                 recordingKeyCodes.insert(keyCode)
                 return true
             }
-            guard Self.hasExactFunctionModifier(event.flags) else { return false }
-            let matches = entries.filter { $0.value.shortcut.keyCode == keyCode }
+            let rawFlags = event.flags.rawValue
+            let modifiers = Shortcut.eventModifiers(rawFlags: rawFlags)
+            let side = ShiftSide.from(rawFlags: rawFlags)
+            let matches = entries.filter {
+                $0.value.shortcut.matchesTapEvent(keyCode: keyCode, modifiers: modifiers, side: side)
+            }
             guard !matches.isEmpty else { return false }
             for (token, entry) in matches {
                 pressedTokensByKeyCode[keyCode, default: []].insert(token)
@@ -2039,7 +2484,7 @@ private final class FunctionHotKeyCenter {
             place: .headInsertEventTap,
             options: .defaultTap,
             eventsOfInterest: eventMask,
-            callback: functionEventTapCallback,
+            callback: hotKeyEventTapCallback,
             userInfo: Unmanaged.passUnretained(self).toOpaque()
         ), let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0) else {
             state = .unavailable
@@ -2069,7 +2514,7 @@ private final class FunctionHotKeyCenter {
         stopTap(nextState: .idle)
     }
 
-    private func stopTap(nextState: FunctionEventTapState) {
+    private func stopTap(nextState: HotKeyEventTapState) {
         releaseAllPressedKeys()
         recordingKeyCodes.removeAll()
         if let runLoopSource {
@@ -2161,7 +2606,7 @@ private struct HotKeyGenerationState {
 private final class HotKeyManager {
     private enum Reference {
         case carbon(EventHotKeyRef)
-        case function(UUID)
+        case eventTap(UUID)
     }
 
     private static var signatureSeed: OSType = 0x51540000
@@ -2207,6 +2652,10 @@ private final class HotKeyManager {
     var isActive: Bool { reference != nil && generationState.isActive }
     var routingSignature: OSType { signature }
 
+    func overlapsActiveShortcut(_ shortcut: Shortcut) -> Bool {
+        isActive && activeShortcut?.overlaps(shortcut) == true
+    }
+
     static func routes(eventSignature: OSType, to managerSignature: OSType) -> Bool {
         eventSignature == managerSignature
     }
@@ -2229,8 +2678,9 @@ private final class HotKeyManager {
         switch GetEventKind(event) {
         case UInt32(kEventHotKeyPressed):
             guard generationState.isActive, pressState.acceptPress() else { return noErr }
-            if let activeShortcut, ShortcutRecorderButton.captureRegisteredShortcut(activeShortcut) {
-                return noErr
+            if ShortcutRecorderButton.hasFocusedRecorder, let activeShortcut {
+                let recorded = activeShortcut.recordingShiftSide(rawFlags: CGEventSource.flagsState(.combinedSessionState).rawValue)
+                if ShortcutRecorderButton.captureRegisteredShortcut(recorded) { return noErr }
             }
             let generation = generationState.generation
             DispatchQueue.main.async { [weak self] in self?.deliverPress(generation: generation) }
@@ -2244,7 +2694,7 @@ private final class HotKeyManager {
     }
 
     func replace(with shortcut: Shortcut) -> Result<Void, HotKeyFailure> {
-        guard shortcut.isFunctionDigit || handler != nil else { return .failure(.failed) }
+        guard shortcut.usesEventTap || handler != nil else { return .failure(.failed) }
         if activeShortcut?.matchesKey(shortcut) == true, reference != nil { return .success(()) }
 
         let candidateGeneration = generationState.nextGeneration
@@ -2273,9 +2723,8 @@ private final class HotKeyManager {
     }
 
     func probe(_ shortcut: Shortcut) -> Result<Void, HotKeyFailure> {
-        if shortcut.usesFunctionModifier {
-            guard shortcut.isFunctionDigit else { return .failure(.failed) }
-            return FunctionHotKeyCenter.shared.probe(shortcut)
+        if shortcut.usesEventTap {
+            return EventTapHotKeyCenter.shared.probe(shortcut)
         }
         switch registerCarbon(shortcut) {
         case .failure(let error): return .failure(error)
@@ -2316,13 +2765,12 @@ private final class HotKeyManager {
     }
 
     private func register(_ shortcut: Shortcut, generation: UInt64) -> Result<Reference, HotKeyFailure> {
-        if shortcut.usesFunctionModifier {
-            guard shortcut.isFunctionDigit else { return .failure(.failed) }
-            return FunctionHotKeyCenter.shared.register(
+        if shortcut.usesEventTap {
+            return EventTapHotKeyCenter.shared.register(
                 shortcut,
-                onKeyDown: { [weak self] in self?.handleFunctionKeyDown(generation: generation) },
-                onKeyUp: { [weak self] in self?.handleFunctionKeyUp(generation: generation) }
-            ).map(Reference.function)
+                onKeyDown: { [weak self] in self?.handleEventTapKeyDown(generation: generation) },
+                onKeyUp: { [weak self] in self?.handleEventTapKeyUp(generation: generation) }
+            ).map(Reference.eventTap)
         }
         return registerCarbon(shortcut).map(Reference.carbon)
     }
@@ -2349,12 +2797,12 @@ private final class HotKeyManager {
         switch reference {
         case .carbon(let carbonReference):
             return UnregisterEventHotKey(carbonReference) == noErr ? .success(()) : .failure(.failed)
-        case .function(let token):
-            return FunctionHotKeyCenter.shared.unregister(token)
+        case .eventTap(let token):
+            return EventTapHotKeyCenter.shared.unregister(token)
         }
     }
 
-    private func handleFunctionKeyDown(generation: UInt64) {
+    private func handleEventTapKeyDown(generation: UInt64) {
         guard generationState.accepts(generation), pressState.acceptPress() else { return }
         if let activeShortcut, ShortcutRecorderButton.captureRegisteredShortcut(activeShortcut) {
             return
@@ -2362,7 +2810,7 @@ private final class HotKeyManager {
         DispatchQueue.main.async { [weak self] in self?.deliverPress(generation: generation) }
     }
 
-    private func handleFunctionKeyUp(generation: UInt64) {
+    private func handleEventTapKeyUp(generation: UInt64) {
         guard generationState.accepts(generation) else { return }
         pressState.release()
     }
@@ -2533,11 +2981,16 @@ private enum WindowPresence {
     }
 
     static func onScreenCount(for pid: pid_t) -> Int {
-        let list = CGWindowListCopyWindowInfo(
-            [.optionOnScreenOnly, .excludeDesktopElements],
-            kCGNullWindowID
-        ) as? [[String: Any]] ?? []
-        return list.filter { isUsableWindow($0, pid: pid) }.count
+        windows(options: [.optionOnScreenOnly, .excludeDesktopElements])
+            .filter { isUsableWindow($0, pid: pid) }.count
+    }
+
+    static func hasUsableWindow(for pid: pid_t) -> Bool {
+        windows(options: [.optionAll, .excludeDesktopElements]).contains { isUsableWindow($0, pid: pid) }
+    }
+
+    private static func windows(options: CGWindowListOption) -> [[String: Any]] {
+        CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] ?? []
     }
 }
 
@@ -2570,9 +3023,11 @@ private final class ToggleEngine {
     private var session: ToggleSession?
     private var launchAttempt = LaunchAttemptState()
     private var visibilityAttempt = LaunchAttemptState()
+    private var remoteInputSession: (processIdentifier: pid_t, previous: NSRunningApplication?)?
 
     func cancelSession() {
         session = nil
+        remoteInputSession = nil
         _ = launchAttempt.invalidate()
         _ = visibilityAttempt.invalidate()
     }
@@ -2593,6 +3048,91 @@ private final class ToggleEngine {
             if !RestorePlanner.shouldRevealAfter(decision) { return }
         }
         reveal(target, launchIfNeeded: launchIfNeeded)
+    }
+
+    func toggleRunningUURemote(_ target: TargetApplication) {
+        _ = visibilityAttempt.invalidate()
+        let workspace = NSWorkspace.shared
+        let configuredURL = URL(fileURLWithPath: target.path).resolvingSymlinksInPath()
+        guard let remote = NSRunningApplication.runningApplications(withBundleIdentifier: target.bundleIdentifier)
+            .first(where: { !$0.isTerminated && $0.bundleURL?.resolvingSymlinksInPath().path == configuredURL.path }) else {
+            remoteInputSession = nil
+            say("请打开已配置的 UU 远程，并进入 Studio 会话后再切换。", .warning)
+            return
+        }
+
+        if let remoteInputSession,
+           remoteInputSession.processIdentifier == remote.processIdentifier,
+           appearsFront(remote) {
+            let previous = remoteInputSession.previous.flatMap {
+                $0.isTerminated ? nil : $0
+            } ?? NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.finder")
+                .first(where: { !$0.isTerminated })
+            guard let previous, previous.activate(options: .activateIgnoringOtherApps) else {
+                say("无法切回本机应用。可以用 Command-Tab 切换。", .warning)
+                return
+            }
+            self.remoteInputSession = nil
+            say("已请求切回本机应用，UU 远程窗口保持打开。")
+            return
+        }
+
+        if WindowPresence.onScreenCount(for: remote.processIdentifier) == 0 {
+            let windows = Accessibility.isTrusted ? Accessibility.windows(for: remote.processIdentifier) : []
+            let minimized = windows.filter { Accessibility.isMinimized($0) == true }
+            if windows.count == 1, let window = minimized.first {
+                guard Accessibility.setMinimized(false, window: window) else {
+                    say("无法恢复 UU 远程窗口，请在 Dock 中打开后再试。", .warning)
+                    return
+                }
+                Accessibility.raise(window)
+            } else if (windows.count > 1 && minimized.count == windows.count)
+                        || !WindowPresence.hasUsableWindow(for: remote.processIdentifier) {
+                say("请先从 Dock 打开要控制的 UU 远程窗口，再切换。", .warning)
+                return
+            }
+        }
+
+        let frontmost = workspace.frontmostApplication
+        let previous = frontmost.flatMap { app in
+            app.activationPolicy == .regular
+                && app.processIdentifier != ProcessInfo.processInfo.processIdentifier
+                && app.processIdentifier != remote.processIdentifier ? app : nil
+        }
+        if remote.isHidden { _ = remote.unhide() }
+        guard remote.activate(options: .activateIgnoringOtherApps) else {
+            say("无法切到 UU 远程窗口，请先在 Dock 中打开会话。", .warning)
+            return
+        }
+        remoteInputSession = (remote.processIdentifier, previous)
+        completeRemoteInputActivation(
+            for: remote.processIdentifier,
+            generation: visibilityAttempt.begin(),
+            retriesRemaining: 1
+        )
+    }
+
+    private func completeRemoteInputActivation(for pid: pid_t, generation: Int, retriesRemaining: Int) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
+            guard let self, self.visibilityAttempt.isLaunching,
+                  self.visibilityAttempt.generation == generation else { return }
+            if let remote = self.verifiedRunningApplication(pid, matching: UURemoteInput.bundleIdentifier),
+               self.appearsFront(remote) {
+                _ = self.visibilityAttempt.complete(generation)
+                if Accessibility.isTrusted,
+                   UURemoteInput.selectSingleOpenScreen(processIdentifier: pid) {
+                    self.say("已选择当前 UU 远程显示屏，再按一次切回本机。")
+                } else {
+                    self.say("已切到 UU 远程。请在「窗口」菜单选择 Studio 的显示屏。", .warning)
+                }
+            } else if retriesRemaining > 0 {
+                self.completeRemoteInputActivation(for: pid, generation: generation, retriesRemaining: retriesRemaining - 1)
+            } else {
+                _ = self.visibilityAttempt.complete(generation)
+                self.remoteInputSession = nil
+                self.say("无法切到 UU 远程，请从 Dock 打开会话。", .warning)
+            }
+        }
     }
 
     private func reveal(_ target: TargetApplication, launchIfNeeded: Bool) {
@@ -3096,10 +3636,264 @@ private enum UpdateCheckService {
     }
 }
 
+// MARK: - System monitor
+
+final class SystemMonitor: SystemMonitorControlling {
+    private static let enabledKey = "quickToggle.systemMonitor.enabled"
+    private static let menuValuesKey = "quickToggle.systemMonitor.menuValues"
+    private static let hoverPopoverKey = "quickToggle.systemMonitor.hoverPopover"
+    private static let modulesKey = "quickToggle.systemMonitor.modules"
+    private static let comparisonTimeZoneKey = "quickToggle.systemMonitor.comparisonTimeZone"
+
+    private let writableDefaults: UserDefaults?
+    private let sampleQueue = DispatchQueue(label: "com.quicktoggle.systemMonitor", qos: .utility)
+    private let sampler: SystemMonitorSampler
+
+    private(set) var isEnabled: Bool
+    private(set) var showsMenuValues: Bool
+    private(set) var showsHoverPopover: Bool
+    private(set) var enabledModules: Set<SystemMonitorModule>
+    private(set) var comparisonTimeZoneID: String
+    private(set) var snapshot: SystemMonitorReadings.Snapshot?
+    private(set) var history = SystemMonitorReadings.History()
+    var onChange: (() -> Void)?
+
+    private var windowVisible = false
+    private var popoverVisible = false
+    private var timer: Timer?
+    private var warmupTimer: Timer?
+    private var isReading = false
+    private var generation = 0
+
+    init(defaults: UserDefaults?, persist: Bool) {
+        writableDefaults = persist ? defaults : nil
+        let energyTracker = DailyEnergyTracker(defaults: defaults, persist: persist)
+        sampler = SystemMonitorSampler(energyTracker: energyTracker)
+        isEnabled = defaults?.object(forKey: Self.enabledKey) as? Bool ?? true
+        showsMenuValues = defaults?.bool(forKey: Self.menuValuesKey) ?? false
+        if let storedHover = defaults?.object(forKey: Self.hoverPopoverKey) as? Bool {
+            showsHoverPopover = storedHover
+        } else {
+            showsHoverPopover = true
+        }
+        if let storedModules = defaults?.stringArray(forKey: Self.modulesKey) {
+            enabledModules = Set(storedModules.compactMap(SystemMonitorModule.init(rawValue:)))
+        } else {
+            enabledModules = SystemMonitorModule.recommendedPreset
+        }
+        let storedTimeZoneID = defaults?.string(forKey: Self.comparisonTimeZoneKey) ?? "UTC"
+        comparisonTimeZoneID = TimeZone(identifier: storedTimeZoneID) == nil ? "UTC" : storedTimeZoneID
+    }
+
+    func setEnabled(_ enabled: Bool) {
+        guard isEnabled != enabled else { return }
+        isEnabled = enabled
+        writableDefaults?.set(enabled, forKey: Self.enabledKey)
+        updateSampling()
+        onChange?()
+    }
+
+    func setShowsMenuValues(_ show: Bool) {
+        guard showsMenuValues != show else { return }
+        showsMenuValues = show
+        writableDefaults?.set(show, forKey: Self.menuValuesKey)
+        updateSampling()
+        onChange?()
+    }
+
+    func setShowsHoverPopover(_ show: Bool) {
+        guard showsHoverPopover != show else { return }
+        showsHoverPopover = show
+        writableDefaults?.set(show, forKey: Self.hoverPopoverKey)
+        onChange?()
+    }
+
+    func setComparisonTimeZoneID(_ identifier: String) {
+        guard identifier != comparisonTimeZoneID, TimeZone(identifier: identifier) != nil else { return }
+        comparisonTimeZoneID = identifier
+        writableDefaults?.set(comparisonTimeZoneID, forKey: Self.comparisonTimeZoneKey)
+        updateSampling(forceImmediateRead: true)
+        onChange?()
+    }
+
+    func setModule(_ module: SystemMonitorModule, enabled: Bool) {
+        var next = enabledModules
+        if enabled {
+            next.insert(module)
+        } else {
+            next.remove(module)
+        }
+        if enabled && !isEnabled {
+            isEnabled = true
+            writableDefaults?.set(true, forKey: Self.enabledKey)
+        }
+        guard next != enabledModules else {
+            updateSampling()
+            onChange?()
+            return
+        }
+        enabledModules = next
+        persistModules()
+        updateSampling(forceImmediateRead: true)
+        onChange?()
+    }
+
+    func setEnabledModules(_ modules: Set<SystemMonitorModule>) {
+        if !modules.isEmpty && !isEnabled {
+            isEnabled = true
+            writableDefaults?.set(true, forKey: Self.enabledKey)
+        }
+        guard modules != enabledModules else {
+            updateSampling()
+            onChange?()
+            return
+        }
+        enabledModules = modules
+        persistModules()
+        updateSampling(forceImmediateRead: true)
+        onChange?()
+    }
+
+    func applyRecommendedPreset() {
+        setEnabledModules(SystemMonitorModule.recommendedPreset)
+    }
+
+    func setWindowVisible(_ visible: Bool) {
+        guard windowVisible != visible else { return }
+        windowVisible = visible
+        updateSampling()
+    }
+
+    func setPopoverVisible(_ visible: Bool) {
+        guard popoverVisible != visible else { return }
+        popoverVisible = visible
+        updateSampling()
+    }
+
+    func stopAllSampling() {
+        windowVisible = false
+        popoverVisible = false
+        invalidateTimers()
+    }
+
+    private func persistModules() {
+        let raw = SystemMonitorModule.allCases.filter { enabledModules.contains($0) }.map(\.rawValue)
+        writableDefaults?.set(raw, forKey: Self.modulesKey)
+    }
+
+    private func invalidateTimers() {
+        generation &+= 1
+        timer?.invalidate()
+        timer = nil
+        warmupTimer?.invalidate()
+        warmupTimer = nil
+        isReading = false
+        snapshot = nil
+        history = SystemMonitorReadings.History()
+        sampleQueue.async { [sampler] in
+            sampler.reset()
+        }
+    }
+
+    private func updateSampling(forceImmediateRead: Bool = false) {
+        let shouldSample = isEnabled && !enabledModules.isEmpty && (windowVisible || popoverVisible || showsMenuValues)
+        guard shouldSample else {
+            invalidateTimers()
+            return
+        }
+        if timer == nil {
+            let timer = Timer(timeInterval: 2.0, repeats: true) { [weak self] _ in self?.read() }
+            timer.tolerance = 0.3
+            self.timer = timer
+            RunLoop.main.add(timer, forMode: .common)
+            read()
+        } else if forceImmediateRead {
+            read()
+        }
+    }
+
+    private func scheduleWarmupIfNeeded() {
+        guard warmupTimer == nil, timer != nil else { return }
+        let warmup = Timer(timeInterval: 0.45, repeats: false) { [weak self] _ in
+            self?.warmupTimer = nil
+            self?.read()
+        }
+        warmup.tolerance = 0.1
+        warmupTimer = warmup
+        RunLoop.main.add(warmup, forMode: .common)
+    }
+
+    private func read() {
+        guard !isReading, timer != nil else { return }
+        let modules = enabledModules
+        guard !modules.isEmpty else { return }
+        isReading = true
+        let expectedGeneration = generation
+        let timeZoneID = comparisonTimeZoneID
+        sampleQueue.async { [weak self, sampler] in
+            let sampled = sampler.sample(modules: modules, comparisonTimeZoneID: timeZoneID)
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.generation == expectedGeneration, self.timer != nil else { return }
+                self.isReading = false
+                if modules.contains(.timeZones), timeZoneID != self.comparisonTimeZoneID {
+                    self.read()
+                    return
+                }
+                let changed = self.snapshot != sampled.snapshot || self.history != sampled.history
+                self.snapshot = sampled.snapshot
+                self.history = sampled.history
+                if sampled.snapshot.needsWarmup {
+                    self.scheduleWarmupIfNeeded()
+                }
+                if changed {
+                    self.onChange?()
+                }
+            }
+        }
+    }
+
+    var menuTitle: String {
+        guard isEnabled && showsMenuValues && !enabledModules.isEmpty else { return "" }
+        return SystemMonitorFormatter.menuBarSummary(modules: enabledModules, snapshot: snapshot)
+    }
+
+    deinit {
+        timer?.invalidate()
+        warmupTimer?.invalidate()
+    }
+}
+
+private func openMacsFanControl(anchorWindow: NSWindow?, reportStatus: @escaping (String, StatusTone) -> Void) {
+    let workspace = NSWorkspace.shared
+    if let url = workspace.urlForApplication(withBundleIdentifier: "com.crystalidea.macsfancontrol") {
+        workspace.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration()) { _, error in
+            guard error != nil else { return }
+            DispatchQueue.main.async { reportStatus("无法打开 Macs Fan Control。", .error) }
+        }
+        return
+    }
+    let alert = NSAlert()
+    alert.messageText = "未安装 Macs Fan Control"
+    alert.informativeText = "轻唤不自带调速驱动也不会自动下载外部软件。如需调节风扇曲线，可前往官网下载 Macs Fan Control。"
+    alert.addButton(withTitle: "打开官方下载页")
+    alert.addButton(withTitle: "取消")
+    let openPage = { (response: NSApplication.ModalResponse) in
+        guard response == .alertFirstButtonReturn,
+              let url = URL(string: "https://crystalidea.com/macs-fan-control/download") else { return }
+        workspace.open(url)
+    }
+    if let anchorWindow {
+        alert.beginSheetModal(for: anchorWindow, completionHandler: openPage)
+    } else {
+        openPage(alert.runModal())
+    }
+}
+
 // MARK: - Application model
 
 private final class QuickToggleModel {
     let previewMode: Bool
+    let systemMonitor: SystemMonitor
     var onChange: (() -> Void)?
     var onSettingsHotKey: (() -> Void)?
     private(set) var bindings: [AppBinding]
@@ -3131,6 +3925,8 @@ private final class QuickToggleModel {
     init(diagnosticMode: Bool, previewMode: Bool = false, previewBindings: [AppBinding]? = nil) {
         self.previewMode = previewMode
         if diagnosticMode {
+            let defaults = previewMode && previewBindings == nil ? UserDefaults(suiteName: "com.quicktoggle.app") : nil
+            systemMonitor = SystemMonitor(defaults: defaults, persist: false)
             preferences = nil
             bindings = []
             isEnabled = false
@@ -3138,7 +3934,6 @@ private final class QuickToggleModel {
             statusMessage = "诊断模式：未读取或写入用户设置。"
             if previewMode, previewBindings == nil {
                 // Read an in-memory copy directly; the migration loader writes defaults.
-                let defaults = UserDefaults(suiteName: "com.quicktoggle.app")
                 themeIdentifier = defaults?.string(forKey: "quickToggle.themeIdentifier") ?? "codexu.default"
                 applicationLayout = ApplicationLayout(rawValue: defaults?.string(forKey: "quickToggle.applicationLayout") ?? "") ?? .list
                 if let data = defaults?.data(forKey: "quickToggle.bindings"),
@@ -3157,6 +3952,7 @@ private final class QuickToggleModel {
             }
             if previewMode, let previewBindings { bindings = previewBindings }
         } else {
+            systemMonitor = SystemMonitor(defaults: .standard, persist: true)
             let store = PreferenceStore()
             preferences = store
             themeIdentifier = store.themeIdentifier
@@ -3200,7 +3996,7 @@ private final class QuickToggleModel {
             case .failure(.occupied):
                 applyStatus("设置快捷键 \(settingsShortcut.displayName) 已被其他应用占用。", tone: .error)
             case .failure(.permissionDenied):
-                applyStatus("设置快捷键 \(settingsShortcut.displayName) 需要辅助功能授权才能监听 fn/🌐。", tone: .error)
+                applyStatus("设置快捷键 \(settingsShortcut.displayName) 需要辅助功能授权才能监听 \(settingsShortcut.eventTapName)。", tone: .error)
             case .failure(.failed):
                 applyStatus("系统无法注册设置快捷键 \(settingsShortcut.displayName)。", tone: .error)
             }
@@ -3231,20 +4027,20 @@ private final class QuickToggleModel {
     }
     var diagnosticSummary: String {
         let configured = bindings.filter { $0.shortcut != nil }.count
-        let configuredFunction = bindings.filter { $0.shortcut?.isFunctionDigit == true }.count
-            + (settingsShortcut.isFunctionDigit ? 1 : 0)
+        let configuredEventTap = bindings.filter { $0.shortcut?.usesEventTap == true }.count
+            + (settingsShortcut.usesEventTap ? 1 : 0)
         let registration = isEnabled
             ? "应用热键 \(registeredShortcutCount)/\(configured) 已注册"
             : "应用热键已全部停用"
         let permission = Accessibility.isTrusted ? "辅助功能已授权" : "辅助功能未授权"
-        let functionChannel = FunctionHotKeyCenter.shared.diagnosticDescription(
-            configuredCount: configuredFunction
+        let eventTapChannel = EventTapHotKeyCenter.shared.diagnosticDescription(
+            configuredCount: configuredEventTap
         )
-        return "\(bindings.count) 个应用 · \(registration) · \(functionChannel) · \(permission)"
+        return "\(bindings.count) 个应用 · \(registration) · \(eventTapChannel) · \(permission)"
     }
     var accessibilityStatus: String {
         Accessibility.isTrusted
-            ? "已授权，可恢复最小化窗口并使用 fn 快捷键。"
+            ? "已授权，可恢复最小化窗口并使用 fn 和左右 Shift 快捷键。"
             : "可选；普通快捷键无需授权。"
     }
 
@@ -3255,7 +4051,48 @@ private final class QuickToggleModel {
         let isExisting: Bool
     }
 
-    func addTarget(url: URL) -> AddTargetOutcome? {
+    var uuRemoteInputBinding: AppBinding? {
+        bindings.first(where: \.switchesUURemoteInput)
+    }
+
+    func configureUURemoteInput(
+        at url: URL?,
+        verify: (URL) -> Bool = UURemoteInput.isVerifiedApplication
+    ) -> UUID? {
+        guard let url else {
+            reportStatus("未找到 UU 远程，请安装并连接 Studio 后再配置。", tone: .warning)
+            return nil
+        }
+        let appURL = url.resolvingSymlinksInPath()
+        guard Bundle(url: appURL)?.bundleIdentifier == UURemoteInput.bundleIdentifier, verify(appURL) else {
+            reportStatus("无法验证所安装的网易 UU 远程，请检查应用来源。", tone: .error)
+            return nil
+        }
+        guard let outcome = addTarget(url: appURL, suggestShortcut: false, launchIfNeeded: false),
+              let index = bindings.firstIndex(where: { $0.id == outcome.bindingID }) else { return nil }
+        if bindings[index].target.path != appURL.path || bindings[index].launchIfNeeded {
+            engines.removeValue(forKey: outcome.bindingID)?.cancelSession()
+            bindings[index].target = TargetApplication(
+                bundleIdentifier: UURemoteInput.bundleIdentifier,
+                name: bindings[index].target.name,
+                path: appURL.path
+            )
+            bindings[index].launchIfNeeded = false
+            saveBindings()
+        }
+        if let shortcut = bindings[index].shortcut {
+            reportStatus("已沿用 \(shortcut.displayName)，按一下切到当前 UU 窗口，再按一下切回。")
+        } else {
+            reportStatus("请在 UU 远程一行录制快捷键，用于在当前 UU 窗口和本机之间切换。")
+        }
+        return outcome.bindingID
+    }
+
+    func addTarget(
+        url: URL,
+        suggestShortcut: Bool = true,
+        launchIfNeeded: Bool = true
+    ) -> AddTargetOutcome? {
         guard let bundle = Bundle(url: url), let identifier = bundle.bundleIdentifier else {
             reportStatus("所选项目不是有效的 macOS 应用。", tone: .error)
             return nil
@@ -3295,11 +4132,11 @@ private final class QuickToggleModel {
                 path: url.path
             ),
             shortcut: nil,
-            launchIfNeeded: true
+            launchIfNeeded: launchIfNeeded
         ))
         saveBindings()
         let outcome = AddTargetOutcome(bindingID: bindingID, isExisting: false)
-        if identifier != "com.apple.finder", let suggested = nextFreeRecommendedDigit {
+        if suggestShortcut, identifier != "com.apple.finder", let suggested = nextFreeRecommendedDigit {
             if applyShortcut(suggested, for: bindingID) {
                 if previewMode {
                     reportStatus("预览：为 \(displayName) 分配 \(suggested.displayName)，本次预览关闭后不保留。")
@@ -3406,12 +4243,12 @@ private final class QuickToggleModel {
             reportStatus("已探测：找不到 \(name)。未改键。", tone: .error)
             return false
         case .usedByQuickToggle:
-            let owner = bindings.first { $0.id != bindingID && $0.shortcut?.matchesKey(candidate) == true }
+            let owner = bindings.first { $0.id != bindingID && $0.shortcut?.overlaps(candidate) == true }
             return handleShortcutConflict(candidate, at: index, reason: owner?.target.name ?? "其他应用", save: saveOnConflict)
         case .occupiedLocally(let owner):
             return handleShortcutConflict(candidate, at: index, reason: owner, save: saveOnConflict)
         case .ready:
-            if settingsShortcut.matchesKey(candidate) {
+            if settingsShortcut.overlaps(candidate) {
                 return handleShortcutConflict(candidate, at: index, reason: "打开 AiGoodChange 窗口", save: saveOnConflict)
             }
         }
@@ -3428,12 +4265,13 @@ private final class QuickToggleModel {
         case .failure(.occupied):
             return handleShortcutConflict(candidate, at: index, reason: "系统或其他软件", save: saveOnConflict)
         case .failure(.permissionDenied):
-            reportStatus("fn/🌐 热键需要“辅助功能”授权；完成授权后请重新录制。\(preservedShortcut)", tone: .error)
+            if candidate.shiftSide != nil, isEnabled { Accessibility.request() }
+            reportStatus("\(candidate.eventTapName) 热键需要“辅助功能”授权；完成授权后请重新录制。\(preservedShortcut)", tone: .error)
             return false
         case .failure(.failed):
             reportStatus(
-                candidate.isFunctionDigit
-                    ? "已探测：系统无法建立 fn/🌐 事件监听。\(preservedShortcut)"
+                candidate.usesEventTap
+                    ? "系统无法建立 \(candidate.eventTapName) 事件监听。\(preservedShortcut)"
                     : "已探测：系统无法注册该组合。\(preservedShortcut)",
                 tone: .error
             )
@@ -3517,12 +4355,13 @@ private final class QuickToggleModel {
             reportStatus("已探测：系统占用。原设置快捷键仍然有效。", tone: .warning)
             return false
         case .failure(.permissionDenied):
-            reportStatus("fn/🌐 热键需要“辅助功能”授权；系统已提示授权，完成后请重新录制。原设置快捷键仍然有效。", tone: .error)
+            if candidate.shiftSide != nil { Accessibility.request() }
+            reportStatus("\(candidate.eventTapName) 热键需要“辅助功能”授权；完成后请重新录制。原设置快捷键仍然有效。", tone: .error)
             return false
         case .failure(.failed):
             reportStatus(
-                candidate.isFunctionDigit
-                    ? "已探测：系统无法建立 fn/🌐 事件监听。原设置快捷键仍然有效。"
+                candidate.usesEventTap
+                    ? "系统无法建立 \(candidate.eventTapName) 事件监听。原设置快捷键仍然有效。"
                     : "已探测：系统无法注册该组合。原设置快捷键仍然有效。",
                 tone: .error
             )
@@ -3772,6 +4611,96 @@ private final class QuickToggleModel {
 
     func importableBindings(in payload: ConfigurationExchange.Payload) -> (importable: [AppBinding], missing: [String]) {
         ConfigurationExchange.partitionImportable(payload.bindings)
+    }
+
+    func sharedSettings() -> ConfigurationExchange.SharedSettings {
+        ConfigurationExchange.SharedSettings(
+            bindings: bindings.map(ConfigurationExchange.SharedSettings.Binding.init),
+            settingsShortcut: settingsShortcut,
+            launchIfNeeded: preferences?.launchIfNeeded ?? true,
+            themeIdentifier: themeIdentifier,
+            applicationLayout: applicationLayout.rawValue
+        )
+    }
+
+    func rememberedSyncFile(for provider: SettingsSyncProvider) throws -> URL? {
+        try preferences?.rememberedSyncFile(for: provider)
+    }
+
+    func rememberSyncFile(_ url: URL, for provider: SettingsSyncProvider) throws {
+        try preferences?.rememberSyncFile(url, for: provider)
+    }
+
+    func planSharedBindings(_ settings: ConfigurationExchange.SharedSettings)
+        -> (bindings: [AppBinding], changed: Int, missing: [String], blockedShortcuts: Int) {
+        settings.mergeBindings(into: bindings, occupied: occupiedHotKeys, localSettingsShortcut: settingsShortcut) { identifier, currentTarget in
+            guard !Self.ownBundleIdentifiers.contains(identifier) else { return nil }
+            if let currentTarget,
+               Bundle(path: currentTarget.path)?.bundleIdentifier == identifier {
+                return currentTarget
+            }
+            guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: identifier),
+                  Bundle(url: url)?.bundleIdentifier == identifier else { return nil }
+            return TargetApplication(bundleIdentifier: identifier,
+                name: ApplicationScanner.displayName(for: url), path: url.path)
+        }
+    }
+
+    func applySharedSettings(_ settings: ConfigurationExchange.SharedSettings) {
+        guard let preferences, settings.isValid else { return }
+        let plan = planSharedBindings(settings)
+        let incomingLayout = ApplicationLayout(rawValue: settings.applicationLayout)
+        let incomingThemeExists = ThemeCatalog.bundled.contains { $0.id == settings.themeIdentifier }
+        let changeTheme = incomingThemeExists && themeIdentifier != settings.themeIdentifier
+        let changeLayout = incomingLayout.map { $0 != applicationLayout } ?? false
+        let changeLaunch = preferences.launchIfNeeded != settings.launchIfNeeded
+        let changeSettingsShortcut = !settingsShortcut.matchesKey(settings.settingsShortcut)
+        var warnings: [String] = []
+        if !plan.missing.isEmpty { warnings.append("跳过 \(plan.missing.count) 个本机未安装的应用") }
+        if plan.blockedShortcuts > 0 { warnings.append("\(plan.blockedShortcuts) 个快捷键与本机设置冲突，已保留原设置") }
+        if !incomingThemeExists { warnings.append("本机保留当前主题") }
+        if incomingLayout == nil { warnings.append("本机保留当前布局") }
+
+        // Retain live registrations and restore sessions for unrelated bindings.
+        if plan.changed > 0 {
+            let newBindings = Dictionary(plan.bindings.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            for binding in bindings {
+                guard let updated = newBindings[binding.id] else { continue }
+                if binding.shortcut != updated.shortcut {
+                    hotKeys.removeValue(forKey: binding.id)?.close()
+                    conflictingBindings.remove(binding.id)
+                }
+                if binding.target != updated.target {
+                    engines.removeValue(forKey: binding.id)?.cancelSession()
+                }
+            }
+            bindings = plan.bindings
+            saveBindings()
+        }
+        var settingsShortcutChanged = false
+        if changeSettingsShortcut {
+            let candidate = settings.settingsShortcut
+            if ShortcutProbe.inspect(candidate, bindings: bindings, excluding: UUID(),
+                asSettings: true, occupied: occupiedHotKeys) == .ready,
+                case .success = settingsHotKey.replace(with: candidate) {
+                settingsShortcut = candidate
+                preferences.settingsShortcut = candidate
+                settingsShortcutChanged = true
+            } else {
+                warnings.append("打开窗口快捷键有冲突或注册失败，已保留本机组合")
+            }
+        }
+        if changeLaunch { preferences.launchIfNeeded = settings.launchIfNeeded }
+        if changeTheme { selectTheme(settings.themeIdentifier) }
+        if changeLayout, let incomingLayout { selectApplicationLayout(incomingLayout) }
+        if isEnabled, plan.changed > 0 || settingsShortcutChanged {
+            let result = registerAll()
+            if result.failed > 0 { warnings.append("\(result.failed) 个应用快捷键未注册") }
+        }
+        let changed = plan.changed > 0 || settingsShortcutChanged || changeLaunch || changeTheme || changeLayout
+        let summary = changed ? "已同步设置，更新 \(plan.changed) 个应用绑定" : "本机无需更新"
+        let details = warnings.isEmpty ? "。" : "；" + warnings.joined(separator: "；") + "。"
+        reportStatus(summary + details, tone: warnings.isEmpty ? .info : .warning)
     }
 
     func applyImportedConfiguration(_ payload: ConfigurationExchange.Payload) -> Bool {
@@ -4046,7 +4975,12 @@ private final class QuickToggleModel {
         for binding in bindings {
             guard let shortcut = binding.shortcut else { continue }
             let manager = hotKeyManager(for: binding.id)
-            if !manager.isActive && (settingsShortcut.matchesKey(shortcut) || OccupiedHotKeys.owner(of: shortcut, in: occupiedHotKeys) != nil) {
+            // Carbon and the event tap cannot see one another's active Shift registrations.
+            let overlapsActiveShift = shortcut.modifiers & UInt32(shiftKey) != 0 && hotKeys.contains {
+                $0.key != binding.id && $0.value.overlapsActiveShortcut(shortcut)
+            }
+            if !manager.isActive && (settingsShortcut.overlaps(shortcut)
+                || OccupiedHotKeys.owner(of: shortcut, in: occupiedHotKeys) != nil || overlapsActiveShift) {
                 conflictingBindings.insert(binding.id)
                 failed += 1
                 continue
@@ -4074,10 +5008,12 @@ private final class QuickToggleModel {
             reportStatus("预览：已点选 \(binding.target.name)。实际呼出与恢复在正式候选中验证。")
             return
         }
-        toggleEngine(for: bindingID).toggle(
-            binding.target,
-            launchIfNeeded: binding.launchIfNeeded
-        )
+        let engine = toggleEngine(for: bindingID)
+        if binding.switchesUURemoteInput {
+            engine.toggleRunningUURemote(binding.target)
+        } else {
+            engine.toggle(binding.target, launchIfNeeded: binding.launchIfNeeded)
+        }
     }
 }
 
@@ -4123,7 +5059,7 @@ private final class ShortcutRecorderButton: GlassActionButton {
         if isRecording {
             DispatchQueue.main.async {
                 guard Self.activeRecorder == nil else { return }
-                FunctionHotKeyCenter.shared.endShortcutRecording()
+                EventTapHotKeyCenter.shared.endShortcutRecording()
             }
         }
     }
@@ -4144,7 +5080,7 @@ private final class ShortcutRecorderButton: GlassActionButton {
     static func captureBeforeGlobalDispatch(_ event: CGEvent) -> Bool {
         guard let recorder = focusedRecorder,
               let keyEvent = NSEvent(cgEvent: event), !keyEvent.isARepeat,
-              let candidate = Shortcut.from(event: keyEvent),
+              let candidate = Shortcut.from(event: keyEvent, rawFlags: event.flags.rawValue),
               candidate.validationError == nil else { return false }
         recorder.queueGlobalCapture(candidate)
         return true
@@ -4193,7 +5129,7 @@ private final class ShortcutRecorderButton: GlassActionButton {
             self.handle(event)
             return nil
         }
-        FunctionHotKeyCenter.shared.beginShortcutRecording()
+        EventTapHotKeyCenter.shared.beginShortcutRecording()
         updateAccessibilityState()
     }
 
@@ -4243,7 +5179,7 @@ private final class ShortcutRecorderButton: GlassActionButton {
         removeMonitor()
         if Self.activeRecorder === self {
             Self.activeRecorder = nil
-            FunctionHotKeyCenter.shared.endShortcutRecording()
+            EventTapHotKeyCenter.shared.endShortcutRecording()
         }
         updateTitle()
         updateAccessibilityState()
@@ -4264,7 +5200,7 @@ private final class ShortcutRecorderButton: GlassActionButton {
     private func updateAccessibilityState() {
         if isRecording {
             setAccessibilityValue("正在录制，请按组合键")
-            setAccessibilityHelp("输入组合键；Esc 取消，Delete 或 Backspace 清除。切换到其他窗口会自动取消。")
+            setAccessibilityHelp("输入组合键，可按住左侧或右侧 Shift。Esc 取消，Delete 或 Backspace 清除。")
         } else {
             setAccessibilityValue(shortcut?.displayName ?? "未设置")
             setAccessibilityHelp("按下按钮后输入组合键；Esc 取消，Delete 或 Backspace 清除。")
@@ -4281,7 +5217,7 @@ private final class GlassCardView: NSBox {
         super.init(frame: frameRect)
         boxType = .custom
         titlePosition = .noTitle
-        cornerRadius = 12
+        cornerRadius = 14
         borderWidth = 1
         updateColors()
         displayOptionsObserver = observeAccessibilityDisplayOptions { [weak self] in
@@ -4574,6 +5510,8 @@ private final class SettingsController: NSObject, NSSearchFieldDelegate, NSWindo
     var isVisible: Bool { window.isVisible || preferencesPanel?.isVisible == true }
     private let listTitle = NSTextField(labelWithString: "我的应用")
     private let preferencesButton = GlassActionButton()
+    private let monitorDashboardView = SystemMonitorDashboardView(frame: .zero)
+    private let monitorPreferencesView = SystemMonitorPreferencesView(frame: .zero)
     fileprivate let themePicker = NSPopUpButton(frame: .zero, pullsDown: false)
     private let updateStatusLabel = NSTextField(wrappingLabelWithString: "")
     private let updateNotesLabel = NSTextField(wrappingLabelWithString: "")
@@ -4581,7 +5519,8 @@ private final class SettingsController: NSObject, NSSearchFieldDelegate, NSWindo
     private let releasePageButton = GlassActionButton()
     private let dailyUpdateCheckButton = NSButton()
     private var preferencesPanel: QuickToggleWindow?
-    private var windowScrimView: WindowScrimView?
+    private var windowBackdrop: LiquidBackdropContainerView?
+    private var prefsBackdrop: LiquidBackdropContainerView?
     private var rowStatusLabels: [UUID: NSTextField] = [:]
     private var lastRenderedBindings: [AppBinding]?
     private var guideExpanded = false
@@ -4656,6 +5595,7 @@ private final class SettingsController: NSObject, NSSearchFieldDelegate, NSWindo
         NSApp.activate(ignoringOtherApps: true)
         window.makeKeyAndOrderFront(nil)
         window.recalculateKeyViewLoop()
+        model.systemMonitor.setWindowVisible(!window.isMiniaturized)
     }
 
     func restorePresentation(_ saved: Presentation) {
@@ -4671,6 +5611,7 @@ private final class SettingsController: NSObject, NSSearchFieldDelegate, NSWindo
 
     /// The model owns hotkeys and preferences; hidden UI can be discarded safely.
     func prepareForBackground() {
+        model.systemMonitor.setWindowVisible(false)
         helpPopover.performClose(nil)
         addPopover.performClose(nil)
         if let panel = preferencesPanel, panel.sheetParent != nil { window.endSheet(panel) }
@@ -4689,6 +5630,7 @@ private final class SettingsController: NSObject, NSSearchFieldDelegate, NSWindo
     }
 
     func refresh() {
+        refreshSystemMonitor()
         themePicker.selectItem(at: ThemeCatalog.bundled.firstIndex { $0.id == model.themeIdentifier } ?? 0)
         layoutControl.selectedSegment = model.applicationLayout == .cards ? 0 : 1
         var restoredFocusScrollTarget: BindingActionRow?
@@ -4747,17 +5689,14 @@ private final class SettingsController: NSObject, NSSearchFieldDelegate, NSWindo
     }
 
     private func buildInterface() {
-        let material = NSVisualEffectView(frame: window.contentView?.bounds ?? .zero)
-        material.autoresizingMask = [.width, .height]
-        material.material = .underWindowBackground
-        material.blendingMode = .behindWindow
-        material.state = .active
-        window.contentView = material
-
-        let scrim = WindowScrimView(frame: material.bounds)
-        scrim.autoresizingMask = [.width, .height]
-        material.addSubview(scrim)
-        windowScrimView = scrim
+        let backdrop = LiquidBackdropContainerView(
+            frame: window.contentView?.bounds ?? .zero,
+            cornerRadius: 16,
+            legacyMaterial: .underWindowBackground
+        )
+        window.contentView = backdrop
+        windowBackdrop = backdrop
+        let host = backdrop.contentHostView
 
         let title = NSTextField(labelWithString: "AiGoodChange")
         title.font = .systemFont(ofSize: 23, weight: .bold)
@@ -4858,10 +5797,17 @@ private final class SettingsController: NSObject, NSSearchFieldDelegate, NSWindo
         searchField.font = .systemFont(ofSize: 12.5)
         searchField.delegate = self
         searchField.sendsSearchStringImmediately = true
+        searchField.isBezeled = false
+        searchField.drawsBackground = false
+        searchField.focusRingType = .none
         searchField.setAccessibilityLabel("搜索应用或快捷键")
         searchField.toolTip = "按 ⌘F 搜索应用名称或快捷键"
         searchField.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        searchField.widthAnchor.constraint(greaterThanOrEqualToConstant: 170).isActive = true
+        let searchContainer = GlassCardView(frame: .zero)
+        searchContainer.cornerRadius = 9
+        pin(searchField, inside: searchContainer, insets: NSEdgeInsets(top: 4, left: 8, bottom: 4, right: 8))
+        searchContainer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        searchContainer.widthAnchor.constraint(greaterThanOrEqualToConstant: 170).isActive = true
         scopeControl.segmentCount = 3
         for (index, label) in ["全部应用", "待设置", "占用记录"].enumerated() {
             scopeControl.setLabel(label, forSegment: index)
@@ -4874,7 +5820,7 @@ private final class SettingsController: NSObject, NSSearchFieldDelegate, NSWindo
         scopeControl.target = self
         scopeControl.action = #selector(changeScope)
         scopeControl.setAccessibilityLabel("列表范围")
-        let filterRow = horizontalStack([searchField, scopeControl], spacing: 12)
+        let filterRow = horizontalStack([searchContainer, scopeControl], spacing: 12)
         filterRow.alignment = .centerY
 
         bindingsStack.orientation = .vertical
@@ -4896,7 +5842,11 @@ private final class SettingsController: NSObject, NSSearchFieldDelegate, NSWindo
         ])
         listScroll.setContentHuggingPriority(.init(1), for: .vertical)
         listScroll.setContentCompressionResistancePriority(.init(1), for: .vertical)
-        listScroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 168).isActive = true
+        // Keep one card visible and let compact windows trade extra list height for status text.
+        listScroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 104).isActive = true
+        let preferredListHeight = listScroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 168)
+        preferredListHeight.priority = .defaultLow
+        preferredListHeight.isActive = true
 
         statusDot.widthAnchor.constraint(equalToConstant: 10).isActive = true
         statusDot.heightAnchor.constraint(equalToConstant: 10).isActive = true
@@ -5269,27 +6219,88 @@ private final class SettingsController: NSObject, NSSearchFieldDelegate, NSWindo
         themeLabel.textColor = VisualPalette.secondaryText
         let footer = horizontalStack([footerHint, footerSpacer, themeLabel, themePicker, preferencesButton], spacing: 8)
         footer.alignment = .centerY
-        buildPreferencesPanel(views: [runtimeCard, updateCard, guideButton, guideCard, appGuideButton, appGuideCard])
+        buildMonitorCard()
+        buildPreferencesPanel(views: [buildMonitorPreferences(), runtimeCard, updateCard, guideButton, guideCard, appGuideButton, appGuideCard])
 
-        let rootStack = verticalStack([header, applicationsCard, statusBanner, footer], spacing: 8)
+        let rootStack = verticalStack([header, monitorDashboardView, applicationsCard, statusBanner, footer], spacing: 8)
         rootStack.translatesAutoresizingMaskIntoConstraints = false
-        material.addSubview(rootStack)
+        host.addSubview(rootStack)
         header.setContentHuggingPriority(.required, for: .vertical)
         statusBanner.setContentHuggingPriority(.required, for: .vertical)
         footer.setContentHuggingPriority(.required, for: .vertical)
         guideButton.setContentHuggingPriority(.required, for: .vertical)
         appGuideButton.setContentHuggingPriority(.required, for: .vertical)
         NSLayoutConstraint.activate([
-            rootStack.leadingAnchor.constraint(equalTo: material.leadingAnchor, constant: 16),
-            rootStack.trailingAnchor.constraint(equalTo: material.trailingAnchor, constant: -16),
-            rootStack.topAnchor.constraint(equalTo: material.topAnchor, constant: 36),
-            rootStack.bottomAnchor.constraint(equalTo: material.bottomAnchor, constant: -12),
+            rootStack.leadingAnchor.constraint(equalTo: host.leadingAnchor, constant: 16),
+            rootStack.trailingAnchor.constraint(equalTo: host.trailingAnchor, constant: -16),
+            rootStack.topAnchor.constraint(equalTo: host.topAnchor, constant: 36),
+            rootStack.bottomAnchor.constraint(equalTo: host.bottomAnchor, constant: -12),
             header.widthAnchor.constraint(equalTo: rootStack.widthAnchor),
+            monitorDashboardView.widthAnchor.constraint(equalTo: rootStack.widthAnchor),
             applicationsCard.widthAnchor.constraint(equalTo: rootStack.widthAnchor),
             statusBanner.widthAnchor.constraint(equalTo: rootStack.widthAnchor),
             footer.widthAnchor.constraint(equalTo: rootStack.widthAnchor)
         ])
         window.initialFirstResponder = addButton
+    }
+
+    private func buildMonitorCard() {
+        monitorDashboardView.onOpenFanSettings = { [weak self] in self?.openFanSettings() }
+        monitorDashboardView.onOpenPreferences = { [weak self] in self?.showPreferences() }
+        monitorDashboardView.onToggleModule = { [weak self] module, enabled in
+            self?.model.systemMonitor.setModule(module, enabled: enabled)
+        }
+        monitorDashboardView.onApplyRecommendedPreset = { [weak self] in
+            self?.model.systemMonitor.applyRecommendedPreset()
+        }
+        monitorDashboardView.isHidden = true
+    }
+
+    private func buildMonitorPreferences() -> NSView {
+        monitorPreferencesView.onMasterToggle = { [weak self] enabled in
+            self?.model.systemMonitor.setEnabled(enabled)
+        }
+        monitorPreferencesView.onMenuModeChanged = { [weak self] showValues in
+            self?.model.systemMonitor.setShowsMenuValues(showValues)
+        }
+        monitorPreferencesView.onHoverToggle = { [weak self] showHover in
+            self?.model.systemMonitor.setShowsHoverPopover(showHover)
+        }
+        monitorPreferencesView.onModuleToggle = { [weak self] module, enabled in
+            self?.model.systemMonitor.setModule(module, enabled: enabled)
+        }
+        monitorPreferencesView.onComparisonTimeZoneChanged = { [weak self] identifier in
+            self?.model.systemMonitor.setComparisonTimeZoneID(identifier)
+        }
+        monitorPreferencesView.onApplyRecommendedPreset = { [weak self] in
+            self?.model.systemMonitor.applyRecommendedPreset()
+        }
+        monitorPreferencesView.onApplyAllModules = { [weak self] allOn in
+            self?.model.systemMonitor.setEnabledModules(allOn ? Set(SystemMonitorModule.allCases) : [])
+        }
+        monitorPreferencesView.onOpenFanSettings = { [weak self] in
+            self?.openFanSettings()
+        }
+        return monitorPreferencesView
+    }
+
+    func refreshSystemMonitor() {
+        let monitor = model.systemMonitor
+        monitorPreferencesView.refresh(monitor: monitor)
+        let hideCard = !monitor.isEnabled
+        if monitorDashboardView.isHidden != hideCard {
+            monitorDashboardView.isHidden = hideCard
+            window.recalculateKeyViewLoop()
+        }
+        if !hideCard {
+            monitorDashboardView.refresh(monitor: monitor)
+        }
+    }
+
+    @objc private func openFanSettings() {
+        openMacsFanControl(anchorWindow: window.attachedSheet ?? window) { [weak self] message, tone in
+            self?.model.reportStatus(message, tone: tone)
+        }
     }
 
     private func buildPreferencesPanel(views: [NSView]) {
@@ -5332,17 +6343,16 @@ private final class SettingsController: NSObject, NSSearchFieldDelegate, NSWindo
         ])
         scroll.setContentHuggingPriority(.init(1), for: .vertical)
         scroll.setContentCompressionResistancePriority(.init(1), for: .vertical)
-        let container = NSVisualEffectView(frame: panel.contentView?.bounds ?? .zero)
-        container.autoresizingMask = [.width, .height]
-        container.material = .hudWindow
-        container.blendingMode = .behindWindow
-        container.state = .active
+        let container = LiquidBackdropContainerView(
+            frame: panel.contentView?.bounds ?? .zero,
+            cornerRadius: 16,
+            legacyMaterial: .hudWindow
+        )
         panel.contentView = container
-        let scrim = WindowScrimView(frame: container.bounds)
-        scrim.autoresizingMask = [.width, .height]
-        container.addSubview(scrim)
+        prefsBackdrop = container
+        let host = container.contentHostView
         let root = verticalStack([scroll, preferencesStatus, footer], spacing: 12)
-        pin(root, inside: container, insets: NSEdgeInsets(top: 20, left: 20, bottom: 16, right: 20))
+        pin(root, inside: host, insets: NSEdgeInsets(top: 20, left: 20, bottom: 16, right: 20))
         root.arrangedSubviews.forEach { $0.widthAnchor.constraint(equalTo: root.widthAnchor).isActive = true }
         content.arrangedSubviews.forEach { $0.widthAnchor.constraint(equalTo: content.widthAnchor).isActive = true }
         views.forEach { $0.setContentHuggingPriority(.required, for: .vertical) }
@@ -5350,10 +6360,14 @@ private final class SettingsController: NSObject, NSSearchFieldDelegate, NSWindo
         preferencesPanel = panel
     }
 
-    @objc private func showPreferences() {
+    @objc func showPreferences() {
         guard let panel = preferencesPanel, window.attachedSheet == nil else { return }
         refresh()
         window.beginSheet(panel)
+    }
+
+    func openPreferencesSheet() {
+        showPreferences()
     }
 
     @objc private func closePreferences() {
@@ -5367,7 +6381,18 @@ private final class SettingsController: NSObject, NSSearchFieldDelegate, NSWindo
     }
 
     func windowWillClose(_ notification: Notification) {
-        if notification.object as? NSWindow === window { onWindowClosed?() }
+        if notification.object as? NSWindow === window {
+            model.systemMonitor.setWindowVisible(false)
+            onWindowClosed?()
+        }
+    }
+
+    func windowDidMiniaturize(_ notification: Notification) {
+        if notification.object as? NSWindow === window { model.systemMonitor.setWindowVisible(false) }
+    }
+
+    func windowDidDeminiaturize(_ notification: Notification) {
+        if notification.object as? NSWindow === window { model.systemMonitor.setWindowVisible(true) }
     }
 
     private func focusSearch() {
@@ -6260,13 +7285,9 @@ private final class SettingsController: NSObject, NSSearchFieldDelegate, NSWindo
         for target in [window, preferencesPanel].compactMap({ $0 }) {
             target.isOpaque = reduced
             target.backgroundColor = reduced ? .windowBackgroundColor : .clear
-            if let material = target.contentView as? NSVisualEffectView {
-                material.state = reduced ? .inactive : .active
-                material.material = reduced ? .contentBackground : .hudWindow
-                material.subviews.compactMap { $0 as? WindowScrimView }.forEach { $0.updateColors() }
-            }
         }
-        windowScrimView?.updateColors()
+        windowBackdrop?.updateBackdrop()
+        prefsBackdrop?.updateBackdrop()
     }
 
     private func applyTheme() {
@@ -6289,6 +7310,8 @@ private final class SettingsController: NSObject, NSSearchFieldDelegate, NSWindo
         }
         if let root = window.contentView { update(root) }
         if let root = preferencesPanel?.contentView { update(root) }
+        monitorDashboardView.refreshColors()
+        monitorPreferencesView.refreshColors()
         window.invalidateShadow()
     }
 
@@ -6320,26 +7343,63 @@ private final class SettingsController: NSObject, NSSearchFieldDelegate, NSWindo
 
     func interfaceLayoutFailures() -> [String] {
         var failures: [String] = []
-        for size in [NSSize(width: 560, height: 500), NSSize(width: 640, height: 620), NSSize(width: 1080, height: 760)] {
-            window.setContentSize(size)
-            window.contentView?.layoutSubtreeIfNeeded()
-            guard let root = window.contentView else { continue }
-            for (name, view) in [("search", searchField as NSView), ("add", addButton), ("feedback", statusBanner), ("preferences", preferencesButton), ("theme", themePicker), ("layout", layoutControl), ("enable", enableButton), ("settingsShortcut", settingsShortcutRecorder)] {
-                let rect = view.convert(view.bounds, to: root)
-                if rect.width < 20 || rect.height < 10 || !root.bounds.insetBy(dx: -1, dy: -1).contains(rect) {
-                    failures.append("\(name) clipped at \(Int(size.width))x\(Int(size.height)): \(rect)")
+        let checkSizes = [NSSize(width: 560, height: 500), NSSize(width: 640, height: 620), NSSize(width: 1080, height: 760)]
+        func verifyAllSizes(tag: String) {
+            for size in checkSizes {
+                window.setContentSize(size)
+                window.contentView?.layoutSubtreeIfNeeded()
+                guard let root = window.contentView else { continue }
+                for (name, view) in [("search", searchField as NSView), ("add", addButton), ("feedback", statusBanner), ("preferences", preferencesButton), ("theme", themePicker), ("layout", layoutControl), ("enable", enableButton), ("settingsShortcut", settingsShortcutRecorder)] {
+                    let rect = view.convert(view.bounds, to: root)
+                    if rect.width < 20 || rect.height < 10 || !root.bounds.insetBy(dx: -1, dy: -1).contains(rect) {
+                        failures.append("\(tag) \(name) clipped at \(Int(size.width))x\(Int(size.height)): \(rect)")
+                    }
                 }
-            }
-            if abs(bindingsStack.bounds.width - listScroll.contentSize.width) > 1 {
-                failures.append("list width did not track viewport at \(Int(size.width))")
-            }
-            if let first = bindingsStack.arrangedSubviews.first {
-                let rowRect = first.convert(first.bounds, to: listScroll.contentView)
-                if !listScroll.contentView.bounds.insetBy(dx: -1, dy: -1).contains(rowRect) {
-                    failures.append("first row starts outside viewport at \(Int(size.width)): \(rowRect), viewport \(listScroll.contentView.bounds)")
+                if abs(bindingsStack.bounds.width - listScroll.contentSize.width) > 1 {
+                    failures.append("\(tag) list width did not track viewport at \(Int(size.width))")
+                }
+                if let first = bindingsStack.arrangedSubviews.first {
+                    let rowRect = first.convert(first.bounds, to: listScroll.contentView)
+                    if !listScroll.contentView.bounds.insetBy(dx: -1, dy: -1).contains(rowRect) {
+                        failures.append("\(tag) first row starts outside viewport at \(Int(size.width)): \(rowRect), viewport \(listScroll.contentView.bounds)")
+                    }
                 }
             }
         }
+
+        verifyAllSizes(tag: "default")
+
+        let previewSnapshot = SystemMonitorReadings.Snapshot(
+            cpu: .init(totalFraction: 0.18, userFraction: 0.12, systemFraction: 0.06),
+            gpu: .init(utilizationFraction: 0.09, tilerFraction: 0.04),
+            memory: .init(usedBytes: 44_500_000_000, totalBytes: 64_000_000_000, compressedBytes: 3_800_000_000, wiredBytes: 6_200_000_000),
+            storage: .init(usedBytes: 454_000_000_000, totalBytes: 995_000_000_000),
+            network: .init(downloadBytesPerSecond: 2_516_582, uploadBytesPerSecond: 327_680, interfaceName: "en0"),
+            power: .init(systemWatts: 18.4, cpuWatts: 6.2, gpuWatts: 2.1, aneWatts: 0.3, adapterInputWatts: nil, adapterRatedWatts: 96, batteryPowerWatts: 38.2, todayWh: 42.5, sessionWh: 12.1, sourceKind: .systemTotal),
+            fansAndSensors: .init(fans: .speeds([.init(actualRPM: 1333, minRPM: 1200, maxRPM: 5600), .init(actualRPM: 1332, minRPM: 1200, maxRPM: 5600)]), cpuTemperatureCelsius: 54),
+            battery: .present(.init(percentage: 86, isCharging: true, isOnAC: true, minutesRemaining: 28, watts: 38.2, adapterRatedWatts: 96)),
+            bluetooth: .connected(["AirPods Pro", "MX Master 3S"]),
+            timeZones: .init(localTime: "09:41", comparisonName: "UTC", comparisonTime: "01:41")
+        )
+        let previewHistory = SystemMonitorReadings.History(
+            cpu: [0.11, 0.14, 0.19, 0.15, 0.22, 0.18],
+            gpu: [0.05, 0.08, 0.12, 0.07, 0.10, 0.09],
+            memory: [0.66, 0.67, 0.68, 0.69, 0.70, 0.70],
+            networkDownload: [400_000, 1_200_000, 900_000, 2_800_000, 2_516_582],
+            networkUpload: [120_000, 210_000, 180_000, 400_000, 327_680],
+            powerWatts: [12.5, 16.0, 24.2, 19.8, 17.5, 18.4]
+        )
+
+        monitorDashboardView.isHidden = false
+        monitorDashboardView.applyPreviewData(modules: SystemMonitorModule.recommendedPreset, snapshot: previewSnapshot, history: previewHistory)
+        verifyAllSizes(tag: "monitor-recommended")
+
+        monitorDashboardView.applyPreviewData(modules: Set(SystemMonitorModule.allCases), snapshot: previewSnapshot, history: previewHistory)
+        verifyAllSizes(tag: "monitor-all")
+
+        monitorDashboardView.isHidden = true
+        window.recalculateKeyViewLoop()
+
         let mainSize = window.frame.size
         guideExpanded = true
         updateGuideVisibility()
@@ -6355,6 +7415,7 @@ private final class SettingsController: NSObject, NSSearchFieldDelegate, NSWindo
                 for (name, appearance) in [("light", NSAppearance.Name.aqua), ("dark", NSAppearance.Name.darkAqua)] {
                     window.appearance = NSAppearance(named: appearance)
                     guard let root = window.contentView else { continue }
+                    monitorDashboardView.isHidden = true
                     root.layoutSubtreeIfNeeded()
                     var imageData: Data?
                     window.effectiveAppearance.performAsCurrentDrawingAppearance {
@@ -6364,6 +7425,20 @@ private final class SettingsController: NSObject, NSSearchFieldDelegate, NSWindo
                     }
                     if let imageData { try imageData.write(to: directory.appendingPathComponent("layout-\(name).png")) }
                     else { failures.append("\(name) appearance produced no image") }
+
+                    monitorDashboardView.isHidden = false
+                    monitorDashboardView.applyPreviewData(modules: Set(SystemMonitorModule.allCases), snapshot: previewSnapshot, history: previewHistory)
+                    root.layoutSubtreeIfNeeded()
+                    var monitorImageData: Data?
+                    window.effectiveAppearance.performAsCurrentDrawingAppearance {
+                        guard let bitmap = root.bitmapImageRepForCachingDisplay(in: root.bounds) else { return }
+                        root.cacheDisplay(in: root.bounds, to: bitmap)
+                        monitorImageData = bitmap.representation(using: .png, properties: [:])
+                    }
+                    if let monitorImageData { try monitorImageData.write(to: directory.appendingPathComponent("layout-monitor-\(name).png")) }
+                    else { failures.append("\(name) monitor appearance produced no image") }
+                    monitorDashboardView.isHidden = true
+
                     if let prefsPanel = preferencesPanel, let prefsRoot = prefsPanel.contentView {
                         prefsPanel.appearance = NSAppearance(named: appearance)
                         prefsPanel.setContentSize(NSSize(width: 590, height: 530))
@@ -6376,6 +7451,19 @@ private final class SettingsController: NSObject, NSSearchFieldDelegate, NSWindo
                         }
                         if let prefsData { try prefsData.write(to: directory.appendingPathComponent("layout-prefs-\(name).png")) }
                         else { failures.append("\(name) appearance produced no prefs image") }
+                    }
+
+                    let hoverController = SystemMonitorHoverPanelController(statusItem: nil, monitor: model.systemMonitor)
+                    if let hoverData = hoverController.renderPreviewPNG(
+                        appearance: appearance,
+                        snapshot: previewSnapshot,
+                        history: previewHistory,
+                        enabledModules: Set(SystemMonitorModule.allCases),
+                        shortcutLabel: model.settingsShortcut.displayName
+                    ) {
+                        try hoverData.write(to: directory.appendingPathComponent("hover-hud-\(name).png"))
+                    } else {
+                        failures.append("\(name) hover HUD produced no image")
                     }
                 }
             } catch { failures.append("appearance render failed: \(error)") }
@@ -6456,12 +7544,17 @@ private final class FirstLaunchRewardController: NSObject, NSWindowDelegate {
 private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let model: QuickToggleModel
     private var statusItem: NSStatusItem?
+    private var hoverOverlay: StatusBarHoverOverlayView?
+    private var hoverPanelController: SystemMonitorHoverPanelController?
+    private var hoverPopoverObserver: NSObjectProtocol?
+    private var isStatusMenuOpen = false
     private var settings: SettingsController?
     private var settingsPresentation: SettingsController.Presentation?
     private var previousApplication: NSRunningApplication?
     private var lastHotKeyRecovery = Date.distantPast
     private var updateCheckTimer: Timer?
     private var statusMenuGeneration = 0
+    private var syncFileBusy = false
     private let firstLaunchReward = FirstLaunchRewardController()
 
     override init() {
@@ -6472,9 +7565,19 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         #endif
         super.init()
         model.onChange = { [weak self] in self?.refreshInterface() }
+        model.systemMonitor.onChange = { [weak self] in self?.refreshSystemMonitor() }
         model.onSettingsHotKey = { [weak self] in
+            self?.hoverPanelController?.dismissImmediately()
             self?.recoverHotKeysIfNeeded()
             self?.toggleSettings()
+        }
+        hoverPopoverObserver = NotificationCenter.default.addObserver(
+            forName: .systemMonitorPopoverVisibilityChanged,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            guard let visible = notification.object as? Bool else { return }
+            self?.model.systemMonitor.setPopoverVisible(visible)
         }
     }
 
@@ -6527,11 +7630,16 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
     func applicationDidHide(_ notification: Notification) { releaseSettings() }
     func applicationWillTerminate(_ notification: Notification) {
         updateCheckTimer?.invalidate()
+        hoverPanelController?.dismissImmediately()
+        if let hoverPopoverObserver { NotificationCenter.default.removeObserver(hoverPopoverObserver) }
+        model.systemMonitor.stopAllSampling()
         model.close()
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
         guard menu === statusItem?.menu else { return }
+        isStatusMenuOpen = true
+        hoverPanelController?.dismissImmediately()
         statusMenuGeneration += 1
         recoverHotKeysIfNeeded()
         populateStatusMenu(menu)
@@ -6539,6 +7647,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
 
     func menuDidClose(_ menu: NSMenu) {
         guard menu === statusItem?.menu else { return }
+        isStatusMenuOpen = false
         let generation = statusMenuGeneration
         // Let the selected item's action finish before dropping menu icons.
         DispatchQueue.main.async { [weak self, weak menu] in
@@ -6553,12 +7662,51 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
             button.image = NSImage(systemSymbolName: "flame.fill", accessibilityDescription: "AiGoodChange")
             button.image?.isTemplate = true
             button.toolTip = "AiGoodChange"
+            let overlay = StatusBarHoverOverlayView(frame: button.bounds)
+            overlay.autoresizingMask = [.width, .height]
+            button.addSubview(overlay)
+            hoverOverlay = overlay
         }
         statusItem = item
+        let hoverController = SystemMonitorHoverPanelController(statusItem: item, monitor: model.systemMonitor)
+        hoverController.shortcutDisplayProvider = { [weak self] in self?.model.settingsShortcut.displayName ?? "⌘3" }
+        hoverController.isMenuOpenProvider = { [weak self] in self?.isStatusMenuOpen ?? false }
+        hoverController.onOpenMainWindow = { [weak self] in
+            self?.recoverHotKeysIfNeeded()
+            self?.showSettings()
+        }
+        hoverController.onOpenPreferences = { [weak self] in
+            self?.recoverHotKeysIfNeeded()
+            self?.showSettings()
+            self?.settings?.openPreferencesSheet()
+        }
+        hoverController.onOpenFanSettings = { [weak self] in
+            openMacsFanControl(anchorWindow: self?.settings?.window) { message, tone in
+                self?.model.reportStatus(message, tone: tone)
+            }
+        }
+        hoverPanelController = hoverController
+        hoverOverlay?.onMouseEntered = { [weak hoverController] in hoverController?.handleStatusItemMouseEntered() }
+        hoverOverlay?.onMouseExited = { [weak hoverController] in hoverController?.handleStatusItemMouseExited() }
+
         let menu = NSMenu()
         menu.delegate = self
         item.menu = menu
         refreshInterface()
+        refreshSystemMonitor()
+        model.systemMonitor.setWindowVisible(false)
+    }
+
+    private func refreshSystemMonitor() {
+        settings?.refreshSystemMonitor()
+        hoverPanelController?.refresh()
+        guard let item = statusItem, let button = item.button else { return }
+        let title = model.systemMonitor.menuTitle
+        guard button.title != title else { return }
+        item.length = title.isEmpty ? NSStatusItem.squareLength : NSStatusItem.variableLength
+        button.imagePosition = title.isEmpty ? .imageOnly : .imageLeading
+        button.title = title
+        button.setAccessibilityLabel(title.isEmpty ? "AiGoodChange" : "AiGoodChange · \(title)")
     }
 
     private func refreshInterface() {
@@ -6600,6 +7748,21 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         appsItem.isEnabled = !model.bindings.isEmpty
         menu.addItem(appsItem)
 
+        let remoteItem = NSMenuItem(title: "UU 远程键鼠切换", action: nil, keyEquivalent: "")
+        let remoteMenu = NSMenu(title: remoteItem.title)
+        if let binding = model.uuRemoteInputBinding {
+            let title = binding.shortcut.map { "切换键鼠焦点    \($0.displayName)" } ?? "切换键鼠焦点"
+            let item = NSMenuItem(title: title, action: #selector(toggleApplicationAction(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = binding.id.uuidString
+            remoteMenu.addItem(item)
+        }
+        addMenuItem("配置快捷键…", action: #selector(configureUURemoteInputAction), to: remoteMenu)
+        remoteItem.submenu = remoteMenu
+        menu.addItem(remoteItem)
+
+        menu.addItem(buildSystemMonitorMenu())
+
         menu.addItem(.separator())
         addMenuItem(model.isEnabled ? "停用全部快捷键" : "启用全部快捷键", action: #selector(toggleEnabledAction), to: menu)
         addMenuItem("申请辅助功能权限", action: #selector(requestAccessibilityAction), to: menu)
@@ -6612,6 +7775,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         }
         addMenuItem("导出配置…", action: #selector(exportConfigurationAction), to: menu)
         addMenuItem("导入配置…", action: #selector(importConfigurationAction), to: menu)
+        for provider in SettingsSyncProvider.allCases { addSyncMenu(for: provider, to: menu) }
         let detailsItem = NSMenuItem(title: "状态与版本", action: nil, keyEquivalent: "")
         let details = NSMenu(title: "状态与版本")
         details.addItem(version)
@@ -6635,6 +7799,27 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         let item = NSMenuItem(title: title, action: action, keyEquivalent: key)
         item.target = self
         menu.addItem(item)
+    }
+
+    private func addSyncMenu(for provider: SettingsSyncProvider, to menu: NSMenu) {
+        let syncItem = NSMenuItem(title: "\(provider.title) 设置同步", action: nil, keyEquivalent: "")
+        let syncMenu = NSMenu(title: syncItem.title)
+        syncMenu.autoenablesItems = false
+        let actions: [(String, Selector)] = [
+            ("创建同步文件…", #selector(createSyncFile(_:))),
+            ("连接或更换同步文件…", #selector(connectSyncFile(_:))),
+            ("上传本机设置…", #selector(uploadSharedSettings(_:))),
+            ("下载并合并设置…", #selector(downloadSharedSettings(_:)))
+        ]
+        for (title, action) in actions {
+            let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
+            item.target = self
+            item.representedObject = provider.rawValue
+            item.isEnabled = !model.previewMode && !syncFileBusy
+            syncMenu.addItem(item)
+        }
+        syncItem.submenu = syncMenu
+        menu.addItem(syncItem)
     }
 
     private func showSettings() {
@@ -6684,10 +7869,90 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         recoverHotKeysIfNeeded()
         showSettings()
     }
+    @objc private func configureUURemoteInputAction() {
+        let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: UURemoteInput.bundleIdentifier)
+        let bindingID = model.configureUURemoteInput(at: url)
+        showSettings()
+        if let bindingID { settings?.revealBinding(bindingID) }
+    }
+
     @objc private func toggleEnabledAction() { model.toggleEnabled() }
     @objc private func toggleApplicationAction(_ sender: NSMenuItem) {
         guard let value = sender.representedObject as? String, let id = UUID(uuidString: value) else { return }
         model.handleHotKey(id)
+    }
+
+    private func buildSystemMonitorMenu() -> NSMenuItem {
+        let monitor = model.systemMonitor
+        let rootItem = NSMenuItem(title: "系统监控", action: nil, keyEquivalent: "")
+        let sub = NSMenu(title: "系统监控")
+
+        let enableItem = NSMenuItem(title: "启用系统监控", action: #selector(toggleSystemMonitorMenuAction), keyEquivalent: "")
+        enableItem.target = self
+        enableItem.state = monitor.isEnabled ? .on : .off
+        sub.addItem(enableItem)
+
+        let menuValuesItem = NSMenuItem(title: "菜单栏显示数值", action: #selector(toggleSystemMonitorMenuValuesAction), keyEquivalent: "")
+        menuValuesItem.target = self
+        menuValuesItem.state = monitor.showsMenuValues ? .on : .off
+        menuValuesItem.isEnabled = monitor.isEnabled
+        sub.addItem(menuValuesItem)
+
+        let hoverItem = NSMenuItem(title: "菜单栏悬停显示悬浮窗", action: #selector(toggleSystemMonitorHoverAction), keyEquivalent: "")
+        hoverItem.target = self
+        hoverItem.state = monitor.showsHoverPopover ? .on : .off
+        hoverItem.isEnabled = monitor.isEnabled
+        sub.addItem(hoverItem)
+
+        sub.addItem(.separator())
+        for module in SystemMonitorModule.allCases {
+            let item = NSMenuItem(title: module.title, action: #selector(toggleSystemMonitorModuleAction(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = module.rawValue
+            item.state = monitor.enabledModules.contains(module) ? .on : .off
+            sub.addItem(item)
+        }
+
+        sub.addItem(.separator())
+        addMenuItem("启用推荐五项（内存/储存/网络/功耗/风扇）", action: #selector(applyRecommendedSystemMonitorAction), to: sub)
+        addMenuItem("打开 Macs Fan Control…", action: #selector(openFanSettingsMenuAction), to: sub)
+        addMenuItem("系统监控设置…", action: #selector(openSystemMonitorPreferencesAction), to: sub)
+        rootItem.submenu = sub
+        return rootItem
+    }
+
+    @objc private func toggleSystemMonitorMenuAction() {
+        model.systemMonitor.setEnabled(!model.systemMonitor.isEnabled)
+    }
+
+    @objc private func toggleSystemMonitorMenuValuesAction() {
+        model.systemMonitor.setShowsMenuValues(!model.systemMonitor.showsMenuValues)
+    }
+
+    @objc private func toggleSystemMonitorHoverAction() {
+        model.systemMonitor.setShowsHoverPopover(!model.systemMonitor.showsHoverPopover)
+    }
+
+    @objc private func toggleSystemMonitorModuleAction(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String,
+              let module = SystemMonitorModule(rawValue: raw) else { return }
+        model.systemMonitor.setModule(module, enabled: !model.systemMonitor.enabledModules.contains(module))
+    }
+
+    @objc private func applyRecommendedSystemMonitorAction() {
+        model.systemMonitor.applyRecommendedPreset()
+    }
+
+    @objc private func openFanSettingsMenuAction() {
+        openMacsFanControl(anchorWindow: settings?.window) { [weak self] message, tone in
+            self?.model.reportStatus(message, tone: tone)
+        }
+    }
+
+    @objc private func openSystemMonitorPreferencesAction() {
+        recoverHotKeysIfNeeded()
+        showSettings()
+        settings?.openPreferencesSheet()
     }
     @objc private func requestAccessibilityAction() { model.requestAccessibility() }
     @objc private func checkForUpdateAction() {
@@ -6758,6 +8023,180 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         alert.addButton(withTitle: "取消")
         guard alert.runModal() == .alertFirstButtonReturn else { return }
         _ = model.applyImportedConfiguration(payload)
+    }
+
+    @objc private func createSyncFile(_ sender: NSMenuItem) {
+        guard let provider = syncProvider(for: sender) else { return }
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.json]
+        panel.canCreateDirectories = true
+        panel.title = "在 \(provider.title) 创建 AiGoodChange 同步文件"
+        panel.message = provider.filePickerHelp
+        panel.nameFieldStringValue = "AiGoodChange-settings.json"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        saveSharedSettings(model.sharedSettings(), to: url, for: provider, replacing: nil)
+    }
+
+    @objc private func connectSyncFile(_ sender: NSMenuItem) {
+        guard let provider = syncProvider(for: sender),
+              let url = chooseSyncFile(for: provider, title: "连接同步文件") else { return }
+        performSyncFileOperation(for: provider, { try ConfigurationExchange.readSyncDocument(at: url) }) { [weak self] _ in
+            guard let self else { return }
+            self.model.reportStatus("已连接 \(provider.title) 的同步文件，可上传或下载设置。")
+            self.rememberSyncFile(url, for: provider)
+        }
+    }
+
+    @objc private func uploadSharedSettings(_ sender: NSMenuItem) {
+        guard let provider = syncProvider(for: sender),
+              let url = syncFile(for: provider, title: "选择要更新的同步文件") else { return }
+        performSyncFileOperation(for: provider, { try ConfigurationExchange.readSyncDocument(at: url) }) { [weak self] document in
+            guard let self else { return }
+            let local = self.model.sharedSettings()
+            let upload = local.preservingFileOnlyBindings(from: document.settings)
+            guard upload != document.settings else {
+                self.model.reportStatus("本机设置与 \(provider.title) 的同步文件一致，无需上传。")
+                self.rememberSyncFile(url, for: provider)
+                return
+            }
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "把本机设置写入 \(provider.title) 的同步文件？"
+            let updated = document.updatedAt.formatted(date: .abbreviated, time: .shortened)
+            alert.informativeText = "文件将采用本机的快捷键、启动偏好、主题和布局，并保留仅在文件中的应用绑定。文件更新时间为 \(updated)。请确认云盘已完成同步。"
+            alert.addButton(withTitle: "上传本机设置")
+            alert.addButton(withTitle: "取消")
+            guard alert.runModal() == .alertFirstButtonReturn else { return }
+            guard self.model.sharedSettings() == local else {
+                self.model.reportStatus("本机设置在确认时发生了变化，请重试。", tone: .warning)
+                return
+            }
+            self.saveSharedSettings(upload, to: url, for: provider, replacing: document)
+        }
+    }
+
+    @objc private func downloadSharedSettings(_ sender: NSMenuItem) {
+        guard let provider = syncProvider(for: sender),
+              let url = syncFile(for: provider, title: "选择要读取的同步文件") else { return }
+        performSyncFileOperation(for: provider, { try ConfigurationExchange.readSyncDocument(at: url) }) { [weak self] document in
+            guard let self else { return }
+            let local = self.model.sharedSettings()
+            let plan = self.model.planSharedBindings(document.settings)
+            if local.hasSamePreferences(as: document.settings), plan.changed == 0 {
+                if plan.missing.isEmpty, plan.blockedShortcuts == 0 {
+                    self.model.reportStatus("本机设置与同步文件一致，无需下载。")
+                } else {
+                    self.model.applySharedSettings(document.settings)
+                }
+                self.rememberSyncFile(url, for: provider)
+                return
+            }
+            let alert = NSAlert()
+            alert.messageText = "合并 \(provider.title) 同步文件中的设置？"
+            alert.informativeText = "将添加或更新 \(plan.changed) 个应用绑定，并应用文件中的快捷键、启动偏好、主题和布局。本机独有的绑定和占用记录会保留。"
+            if !plan.missing.isEmpty {
+                alert.informativeText += "\n本机未安装的 \(plan.missing.count) 个应用将跳过。"
+            }
+            if plan.blockedShortcuts > 0 {
+                alert.informativeText += "\n\(plan.blockedShortcuts) 个快捷键与本机设置冲突，将保留本机设置。"
+            }
+            alert.addButton(withTitle: "合并到本机")
+            alert.addButton(withTitle: "取消")
+            guard alert.runModal() == .alertFirstButtonReturn else { return }
+            self.performSyncFileOperation(for: provider, { try ConfigurationExchange.readSyncDocument(at: url) }) { [weak self] latest in
+                guard let self else { return }
+                guard latest == document else {
+                    self.model.reportStatus("同步文件已变更。请重新选择文件并确认最新版本。", tone: .warning)
+                    return
+                }
+                guard self.model.sharedSettings() == local else {
+                    self.model.reportStatus("本机设置在确认时发生了变化，请重试。", tone: .warning)
+                    return
+                }
+                self.model.applySharedSettings(document.settings)
+                self.rememberSyncFile(url, for: provider)
+            }
+        }
+    }
+
+    private func syncProvider(for sender: NSMenuItem) -> SettingsSyncProvider? {
+        guard !model.previewMode, !syncFileBusy else { return nil }
+        guard let value = sender.representedObject as? String else { return nil }
+        return SettingsSyncProvider(rawValue: value)
+    }
+
+    private func syncFile(for provider: SettingsSyncProvider, title: String) -> URL? {
+        do {
+            if let url = try model.rememberedSyncFile(for: provider) { return url }
+        } catch {
+            model.reportStatus("\(provider.title) 的同步文件位置已失效，请重新选择。", tone: .warning)
+        }
+        return chooseSyncFile(for: provider, title: title)
+    }
+
+    private func chooseSyncFile(for provider: SettingsSyncProvider, title: String) -> URL? {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.json]
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.title = "\(provider.title) · \(title)"
+        panel.message = provider.filePickerHelp
+        guard panel.runModal() == .OK, let url = panel.url else { return nil }
+        for other in SettingsSyncProvider.allCases where other != provider {
+            if let remembered = try? model.rememberedSyncFile(for: other),
+               remembered.standardizedFileURL == url.standardizedFileURL {
+                model.reportStatus("所选文件已连接到 \(other.title)。请为 \(provider.title) 选择其云盘中的同步文件。", tone: .warning)
+                return nil
+            }
+        }
+        return url
+    }
+
+    private func rememberSyncFile(_ url: URL, for provider: SettingsSyncProvider) {
+        do {
+            try model.rememberSyncFile(url, for: provider)
+        } catch {
+            model.reportStatus(model.statusMessage + "未能记住同步文件位置，下次请重新选择。", tone: .warning)
+        }
+    }
+
+    private func saveSharedSettings(
+        _ settings: ConfigurationExchange.SharedSettings,
+        to url: URL,
+        for provider: SettingsSyncProvider,
+        replacing expected: ConfigurationExchange.SyncDocument?
+    ) {
+        let document = ConfigurationExchange.SyncDocument(settings: settings)
+        performSyncFileOperation(for: provider, {
+            try ConfigurationExchange.writeSyncDocument(document, to: url, replacing: expected)
+        }) { [weak self] in
+            guard let self else { return }
+            self.model.reportStatus("设置已写入文件。请等待 \(provider.title) 同步后，在另一台 Mac 下载。")
+            self.rememberSyncFile(url, for: provider)
+        }
+    }
+
+    private func performSyncFileOperation<T>(
+        for provider: SettingsSyncProvider,
+        _ operation: @escaping () throws -> T,
+        completion: @escaping (T) -> Void
+    ) {
+        guard !syncFileBusy else { return }
+        syncFileBusy = true
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let result = Result(catching: operation)
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.syncFileBusy = false
+                switch result {
+                case .success(let value): completion(value)
+                case .failure(let error as ConfigurationExchange.SyncError):
+                    self.model.reportStatus(error.localizedDescription, tone: .warning)
+                case .failure:
+                    self.model.reportStatus(provider.unavailableMessage, tone: .error)
+                }
+            }
+        }
     }
 
     @objc private func quitAction() { NSApp.terminate(nil) }
@@ -8691,6 +10130,7 @@ private enum SelfTest {
     static func run() -> Bool {
         var failures: [String] = []
         checkShortcutRules(&failures)
+        checkShiftSides(&failures)
         checkSystemKeyboardOverlap(&failures)
         checkTransaction(&failures)
         checkHotKeyPressState(&failures)
@@ -8707,14 +10147,18 @@ private enum SelfTest {
         checkShortcutSuggester(&failures)
         checkBindingOrder(&failures)
         checkConfigurationExchange(&failures)
+        checkSharedSettings(&failures)
+        checkSyncProviderLocations(&failures)
         checkRecorderGate(&failures)
         checkApplicationScanner(&failures)
+        checkUURemoteInputSetup(&failures)
         checkConfirmedShortcuts(&failures)
         checkStatusPolicy(&failures)
         checkLoginAtLaunch(&failures)
         checkIconNormalizer(&failures)
         checkDiagnosticSummary(&failures)
         checkApplicationFiltering(&failures)
+        checkSystemMonitor(&failures)
 
         if failures.isEmpty {
             print("QuickToggle self-test passed")
@@ -8804,6 +10248,69 @@ private enum SelfTest {
         }
     }
 
+    private static func checkShiftSides(_ failures: inout [String]) {
+        let keyCode = UInt32(kVK_ANSI_K)
+        let modifiers = UInt32(cmdKey | shiftKey)
+        let left = Shortcut(keyCode: keyCode, modifiers: modifiers, label: "K", shiftSide: .left)
+        let right = Shortcut(keyCode: keyCode, modifiers: modifiers, label: "K", shiftSide: .right)
+        let either = Shortcut(keyCode: keyCode, modifiers: modifiers, label: "K")
+        let missingShift = Shortcut(keyCode: keyCode, modifiers: UInt32(cmdKey), label: "K", shiftSide: .right)
+        if left.matchesKey(right) || left.overlaps(right) || !either.overlaps(left) || !right.overlaps(either)
+            || !left.canRegisterWithEventTap || !right.canRegisterWithEventTap || either.usesEventTap
+            || missingShift.validationError == nil || missingShift.canRegisterWithEventTap {
+            failures.append("Shift shortcut routing or overlap was incorrect")
+        }
+        if left.displayName != "左⇧⌘K" || right.displayName != "右⇧⌘K" || either.displayName != "⇧⌘K" {
+            failures.append("Shift shortcut labels did not distinguish the recorded sides")
+        }
+        let baseFlags = CGEventFlags.maskCommand.union(.maskShift).rawValue
+        let leftFlags = baseFlags | 0x02
+        let rightFlags = baseFlags | 0x04
+        let bothFlags = baseFlags | 0x06
+        let extraFlags = leftFlags | CGEventFlags.maskAlternate.rawValue
+        for (raw, wantsLeft, wantsRight) in [(leftFlags, true, false), (rightFlags, false, true),
+            (bothFlags, false, false), (baseFlags, false, false), (extraFlags, false, false)] {
+            let eventModifiers = Shortcut.eventModifiers(rawFlags: raw)
+            let side = ShiftSide.from(rawFlags: raw)
+            if left.matchesTapEvent(keyCode: keyCode, modifiers: eventModifiers, side: side) != wantsLeft
+                || right.matchesTapEvent(keyCode: keyCode, modifiers: eventModifiers, side: side) != wantsRight {
+                failures.append("side-aware dispatch accepted the wrong physical keyboard event")
+            }
+        }
+        for (raw, expected) in [(leftFlags, left), (rightFlags, right), (bothFlags, either)] {
+            let event = NSEvent.keyEvent(
+                with: .keyDown, location: .zero, modifierFlags: .init(rawValue: UInt(raw)),
+                timestamp: 0, windowNumber: 0, context: nil, characters: "K",
+                charactersIgnoringModifiers: "K", isARepeat: false, keyCode: UInt16(keyCode)
+            )
+            if event.flatMap(Shortcut.from(event:)) != expected
+                || event.flatMap({ Shortcut.from(event: $0, rawFlags: raw) }) != expected
+                || either.recordingShiftSide(rawFlags: raw) != expected {
+                failures.append("Shift recorder did not preserve the physical side")
+            }
+        }
+        let occupied = [OccupiedHotKeyEntry(name: "left", shortcut: left)]
+        if OccupiedHotKeys.owner(of: right, in: occupied) != nil
+            || OccupiedHotKeys.owner(of: either, in: occupied) != "left" {
+            failures.append("sided and legacy Shift conflict checks disagreed")
+        }
+        do {
+            let legacy = #"{"keyCode":40,"modifiers":768,"label":"K"}"#
+            if try JSONDecoder().decode(Shortcut.self, from: Data(legacy.utf8)) != either {
+                failures.append("existing unsided Shift preferences stopped decoding")
+            }
+            let shared = ConfigurationExchange.SharedSettings(bindings: [], settingsShortcut: right,
+                launchIfNeeded: true, themeIdentifier: "codexu.default", applicationLayout: "list")
+            let document = ConfigurationExchange.SyncDocument(settings: shared)
+            let data = try JSONEncoder().encode(document)
+            if try JSONDecoder().decode(ConfigurationExchange.SyncDocument.self, from: data) != document {
+                failures.append("Shift side was lost from a version-one sync document")
+            }
+        } catch {
+            failures.append("Shift settings persistence check failed: \(error.localizedDescription)")
+        }
+    }
+
     private static func checkSystemKeyboardOverlap(_ failures: inout [String]) {
         if UInt64(fnModifierMask) != CGEventFlags.maskSecondaryFn.rawValue {
             failures.append("persisted fn modifier did not match CGEventFlags.maskSecondaryFn")
@@ -8821,9 +10328,13 @@ private enum SelfTest {
             .contains("已关闭") {
             failures.append("standard function-key preference mapping was incomplete")
         }
-        if !FunctionHotKeyCenter.hasExactFunctionModifier(.maskSecondaryFn)
-            || FunctionHotKeyCenter.hasExactFunctionModifier([.maskSecondaryFn, .maskCommand])
-            || FunctionHotKeyCenter.hasExactFunctionModifier(.maskCommand) {
+        let fnKey = Shortcut(keyCode: UInt32(kVK_ANSI_1), modifiers: fnModifierMask, label: "1")
+        if !fnKey.matchesTapEvent(keyCode: fnKey.keyCode,
+            modifiers: Shortcut.eventModifiers(rawFlags: CGEventFlags.maskSecondaryFn.rawValue), side: nil)
+            || fnKey.matchesTapEvent(keyCode: fnKey.keyCode,
+                modifiers: Shortcut.eventModifiers(rawFlags: CGEventFlags.maskSecondaryFn.union(.maskCommand).rawValue), side: nil)
+            || fnKey.matchesTapEvent(keyCode: fnKey.keyCode,
+                modifiers: Shortcut.eventModifiers(rawFlags: CGEventFlags.maskCommand.rawValue), side: nil) {
             failures.append("fn event-tap modifier matching was not exact")
         }
     }
@@ -8979,6 +10490,38 @@ private enum SelfTest {
         }
         if minimizeFailedShouldNotReveal {
             failures.append("failed minimize unexpectedly fell through to reveal")
+        }
+    }
+
+    private static func checkUURemoteInputSetup(_ failures: inout [String]) {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("qt-uu-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let app = makeFixtureApp(named: "UURemote", bundleID: UURemoteInput.bundleIdentifier, in: root)
+        let other = makeFixtureApp(named: "Other", bundleID: "test.uu.unrelated", in: root)
+        let shortcut = Shortcut(keyCode: UInt32(kVK_ANSI_U), modifiers: UInt32(cmdKey | shiftKey), label: "U")
+        let original = AppBinding(id: UUID(), target: TargetApplication(
+            bundleIdentifier: UURemoteInput.bundleIdentifier, name: "UU 远程", path: app.path
+        ), shortcut: shortcut, launchIfNeeded: true)
+        let model = QuickToggleModel(diagnosticMode: true, previewMode: true, previewBindings: [original])
+        defer { model.close() }
+        if model.uuRemoteInputBinding != nil ||
+            model.configureUURemoteInput(at: nil) != nil ||
+            model.configureUURemoteInput(at: other, verify: { _ in true }) != nil ||
+            model.configureUURemoteInput(at: app) != nil || model.bindings != [original] {
+            failures.append("UU input setup modified bindings before verifying the selected app")
+        }
+        let configured = model.configureUURemoteInput(at: app, verify: { _ in true })
+        if configured != original.id || model.uuRemoteInputBinding?.shortcut != shortcut ||
+            model.uuRemoteInputBinding?.launchIfNeeded != false || model.bindings.count != 1 {
+            failures.append("UU input setup failed to preserve an existing shortcut")
+        }
+
+        let empty = QuickToggleModel(diagnosticMode: true, previewMode: true, previewBindings: [])
+        defer { empty.close() }
+        let added = empty.configureUURemoteInput(at: app, verify: { _ in true })
+        if added == nil || empty.uuRemoteInputBinding?.id != added ||
+            empty.uuRemoteInputBinding?.shortcut != nil || empty.bindings.count != 1 {
+            failures.append("UU input setup auto-assigned a shortcut or did not create the focus-only binding")
         }
     }
 
@@ -9698,6 +11241,152 @@ private enum SelfTest {
         }
     }
 
+    private static func checkSharedSettings(_ failures: inout [String]) {
+        let shortcut = Shortcut(keyCode: UInt32(kVK_ANSI_3), modifiers: UInt32(cmdKey), label: "3")
+        let browser = AppBinding(id: UUID(), target: TargetApplication(
+            bundleIdentifier: "com.example.browser", name: "Browser", path: "/Users/test-private/Browser.app"),
+            shortcut: nil, launchIfNeeded: true)
+        let editor = AppBinding(id: UUID(), target: TargetApplication(
+            bundleIdentifier: "com.example.editor", name: "Editor", path: "/Applications/Editor.app"),
+            shortcut: nil, launchIfNeeded: false)
+        let ghost = AppBinding(id: UUID(), target: TargetApplication(
+            bundleIdentifier: "com.example.missing", name: "Missing", path: "/Applications/Missing.app"),
+            shortcut: nil, launchIfNeeded: false)
+        func settings(_ bindings: [AppBinding]) -> ConfigurationExchange.SharedSettings {
+            .init(bindings: bindings.map(ConfigurationExchange.SharedSettings.Binding.init),
+                settingsShortcut: shortcut, launchIfNeeded: true,
+                themeIdentifier: "codexu.default", applicationLayout: "cards")
+        }
+        let localBrowser = AppBinding(id: UUID(), target: TargetApplication(
+            bundleIdentifier: browser.target.bundleIdentifier, name: browser.target.name,
+            path: "/Applications/Browser.app"), shortcut: nil, launchIfNeeded: false)
+        let shared = settings([browser, ghost])
+        let plan = shared.mergeBindings(into: [localBrowser, editor]) { identifier, target in
+            identifier == ghost.target.bundleIdentifier ? nil : target
+        }
+        if plan.changed != 1 || plan.missing != [ghost.target.bundleIdentifier]
+            || plan.bindings.map(\.id) != [localBrowser.id, editor.id]
+            || plan.bindings.first?.target.path != localBrowser.target.path
+            || plan.bindings.first?.launchIfNeeded != true {
+            failures.append("settings sync did not preserve local-only bindings and paths")
+        }
+        if !shared.isValid || settings([browser, browser]).isValid
+            || settings([browser]).preservingFileOnlyBindings(from: shared) != shared {
+            failures.append("settings sync rejected valid settings or lost file-only bindings")
+        }
+        let retained = Shortcut(keyCode: UInt32(kVK_ANSI_1), modifiers: UInt32(cmdKey), label: "1")
+        let occupiedKey = Shortcut(keyCode: UInt32(kVK_ANSI_2), modifiers: UInt32(cmdKey), label: "2")
+        var workingBrowser = localBrowser
+        workingBrowser.launchIfNeeded = true
+        workingBrowser.shortcut = retained
+        var localEditor = editor
+        localEditor.shortcut = occupiedKey
+        var cloudBrowser = browser
+        cloudBrowser.shortcut = occupiedKey
+        let protected = settings([cloudBrowser]).mergeBindings(
+            into: [workingBrowser, localEditor]
+        ) { _, target in target }
+        let occupiedPlan = settings([cloudBrowser]).mergeBindings(into: [workingBrowser],
+            occupied: [.init(name: "本机占用", shortcut: occupiedKey)]) { _, target in target }
+        if protected.blockedShortcuts != 1 || protected.bindings != [workingBrowser, localEditor]
+            || occupiedPlan.blockedShortcuts != 1 || occupiedPlan.bindings != [workingBrowser] {
+            failures.append("settings sync overwrote a local shortcut with a conflicting key")
+        }
+
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString).appendingPathExtension("json")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let first = ConfigurationExchange.SyncDocument(settings: shared)
+        let second = ConfigurationExchange.SyncDocument(settings: settings([editor]))
+        do {
+            try ConfigurationExchange.writeSyncDocument(first, to: url, replacing: nil)
+            let restored = try ConfigurationExchange.readSyncDocument(at: url)
+            let bytes = try Data(contentsOf: url)
+            if restored != first || String(decoding: bytes, as: UTF8.self).contains("/Users/test-private") {
+                failures.append("portable settings did not round-trip or included a local path")
+            }
+            do {
+                try ConfigurationExchange.writeSyncDocument(second, to: url, replacing: nil)
+                failures.append("creating a sync file replaced an existing file")
+            } catch ConfigurationExchange.SyncError.alreadyExists { }
+            try ConfigurationExchange.writeSyncDocument(second, to: url, replacing: restored)
+            do {
+                try ConfigurationExchange.writeSyncDocument(first, to: url, replacing: restored)
+                failures.append("an outdated sync write replaced the latest version")
+            } catch ConfigurationExchange.SyncError.newerRevision { }
+            if try ConfigurationExchange.readSyncDocument(at: url) != second {
+                failures.append("latest sync revision was not preserved")
+            }
+            let oversized = ConfigurationExchange.SyncDocument(settings: .init(
+                bindings: [], settingsShortcut: shortcut, launchIfNeeded: true,
+                themeIdentifier: String(repeating: "a", count: 1_048_576), applicationLayout: "cards"))
+            do {
+                try ConfigurationExchange.writeSyncDocument(oversized, to: url, replacing: second)
+                failures.append("an oversized config replaced the existing file")
+            } catch ConfigurationExchange.SyncError.tooLarge { }
+            if try ConfigurationExchange.readSyncDocument(at: url) != second {
+                failures.append("the existing file changed after rejecting an oversized config")
+            }
+            let legacy = #"{"formatVersion":1,"revision":"A6B18FCA-99C8-4A55-827B-7F856E2F031F","updatedAt":0,"settings":{"bindings":[],"settingsShortcut":{"keyCode":20,"modifiers":256,"label":"3"},"launchIfNeeded":true,"themeIdentifier":"codexu.default","applicationLayout":"cards"}}"#
+            try Data(legacy.utf8).write(to: url, options: .atomic)
+            let oldICloudDocument = try ConfigurationExchange.readSyncDocument(at: url)
+            if oldICloudDocument.settings != settings([]) {
+                failures.append("the original iCloud v1 sync document was not readable")
+            }
+        } catch {
+            failures.append("settings sync file check failed: \(error.localizedDescription)")
+        }
+    }
+
+    private static func checkSyncProviderLocations(_ failures: inout [String]) {
+        let suite = "quicktoggle.sync-\(UUID().uuidString)"
+        let fixture = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let iCloudFile = fixture.appendingPathComponent("icloud.json")
+        let googleFile = fixture.appendingPathComponent("google.json")
+        guard let defaults = UserDefaults(suiteName: suite) else {
+            failures.append("could not isolate sync file preferences")
+            return
+        }
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: fixture)
+        }
+        do {
+            try FileManager.default.createDirectory(at: fixture, withIntermediateDirectories: true)
+            try Data().write(to: iCloudFile)
+            try Data().write(to: googleFile)
+            let initial = PreferenceStore(defaults: defaults)
+            try initial.rememberSyncFile(iCloudFile, for: .iCloudDrive)
+            if try initial.rememberedSyncFile(for: .googleDrive) != nil {
+                failures.append("Google Drive unexpectedly reused the iCloud file")
+            }
+            try initial.rememberSyncFile(googleFile, for: .googleDrive)
+            let restored = PreferenceStore(defaults: defaults)
+            if try restored.rememberedSyncFile(for: .iCloudDrive)?.standardizedFileURL != iCloudFile.standardizedFileURL
+                || restored.rememberedSyncFile(for: .googleDrive)?.standardizedFileURL != googleFile.standardizedFileURL {
+                failures.append("sync provider paths were not restored independently")
+            }
+            try Data([0x43]).write(to: googleFile, options: .atomic)
+            try restored.rememberSyncFile(googleFile, for: .googleDrive)
+            guard let updated = try PreferenceStore(defaults: defaults).rememberedSyncFile(for: .googleDrive),
+                  try Data(contentsOf: updated) == Data([0x43]) else {
+                failures.append("the provider bookmark no longer resolved after an atomic replacement")
+                return
+            }
+            defaults.set(Data([0xff]), forKey: "quickToggle.syncFileBookmark.googleDrive")
+            do {
+                _ = try restored.rememberedSyncFile(for: .googleDrive)
+                failures.append("an invalid Google Drive bookmark was accepted")
+            } catch {
+                if try restored.rememberedSyncFile(for: .iCloudDrive)?.standardizedFileURL != iCloudFile.standardizedFileURL {
+                    failures.append("a bad Google Drive bookmark changed the iCloud reference")
+                }
+            }
+        } catch {
+            failures.append("provider bookmark check failed: \(error.localizedDescription)")
+        }
+    }
+
     private static func checkStatusPolicy(_ failures: inout [String]) {
         let sticky = Date().addingTimeInterval(10)
         if !StatusPolicy.shouldKeepCurrent(current: .error, incoming: .info, stickyUntil: sticky) {
@@ -9792,7 +11481,7 @@ private enum SelfTest {
         if !summary.contains("辅助功能") {
             failures.append("runtime diagnostic summary lost accessibility state")
         }
-        if !summary.contains("Fn 通道未使用") {
+        if !summary.contains("事件热键通道未使用") {
             failures.append("runtime diagnostic summary lost fn event-tap state")
         }
     }
@@ -9823,6 +11512,150 @@ private enum SelfTest {
         }
         if preview.shortcutState(for: pending).text != "待设置" {
             failures.append("pending shortcut lost its state in preview")
+        }
+    }
+
+    private static func checkSystemMonitor(_ failures: inout [String]) {
+        let suiteName = "quicktoggle.selftest.sysmon.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let monitor = SystemMonitor(defaults: defaults, persist: true)
+        if !monitor.isEnabled || monitor.showsMenuValues || !monitor.showsHoverPopover
+            || monitor.enabledModules != SystemMonitorModule.recommendedPreset || !monitor.enabledModules.contains(.network)
+            || !monitor.menuTitle.isEmpty {
+            failures.append("system monitor did not default to the recommended modules and an icon-only menu bar")
+        }
+        monitor.setModule(.network, enabled: false)
+        let withNetworkDisabled = SystemMonitor(defaults: defaults, persist: false)
+        if !withNetworkDisabled.isEnabled || withNetworkDisabled.enabledModules != SystemMonitorModule.recommendedPreset.subtracting([.network]) {
+            failures.append("system monitor did not preserve an explicitly disabled network module")
+        }
+        monitor.setEnabledModules([])
+        monitor.setEnabled(false)
+        let withMonitorDisabled = SystemMonitor(defaults: defaults, persist: false)
+        if withMonitorDisabled.isEnabled || !withMonitorDisabled.enabledModules.isEmpty {
+            failures.append("system monitor did not preserve the disabled monitor and empty module selection")
+        }
+        if monitor.comparisonTimeZoneID != "UTC" {
+            failures.append("system monitor comparison time zone did not default to UTC")
+        }
+        monitor.setComparisonTimeZoneID("Asia/Shanghai")
+        monitor.setComparisonTimeZoneID("Invalid/Zone")
+        if monitor.comparisonTimeZoneID != "Asia/Shanghai"
+            || SystemMonitor(defaults: defaults, persist: false).comparisonTimeZoneID != "Asia/Shanghai" {
+            failures.append("system monitor did not validate and persist comparison time zone")
+        }
+
+        monitor.setModule(.memory, enabled: true)
+        if !monitor.isEnabled || monitor.enabledModules != [.memory] {
+            failures.append("enabling a monitor module did not auto-enable monitor")
+        }
+
+        monitor.applyRecommendedPreset()
+        if monitor.enabledModules != SystemMonitorModule.recommendedPreset {
+            failures.append("recommended monitor preset mismatch")
+        }
+
+        let sampler = SystemMonitorSampler()
+        let memOnly = sampler.sample(modules: [.memory]).snapshot
+        if memOnly.cpu != nil || memOnly.gpu != nil || memOnly.storage != nil || memOnly.network != nil
+            || memOnly.power != nil || memOnly.fansAndSensors != nil || memOnly.battery != nil
+            || memOnly.bluetooth != nil || memOnly.timeZones != nil {
+            failures.append("system monitor sampler read disabled modules")
+        }
+        if memOnly.memory == nil {
+            failures.append("system monitor failed to sample memory")
+        }
+        let timeOnly = sampler.sample(modules: [.timeZones], comparisonTimeZoneID: "America/Los_Angeles").snapshot
+        if timeOnly.timeZones?.comparisonName.isEmpty != false || timeOnly.timeZones?.comparisonTime.isEmpty != false
+            || timeOnly.bluetooth != nil {
+            failures.append("system monitor did not read the selected comparison clock in isolation")
+        }
+
+        let testSnapshot = SystemMonitorReadings.Snapshot(
+            cpu: .init(totalFraction: 0.25, userFraction: 0.18, systemFraction: 0.07),
+            memory: .init(usedBytes: 32_000_000_000, totalBytes: 64_000_000_000),
+            network: .init(downloadBytesPerSecond: 2_097_152, uploadBytesPerSecond: 512_000, interfaceName: "en0"),
+            power: .init(systemWatts: 18.4, cpuWatts: 6.2, gpuWatts: 2.1, aneWatts: nil, adapterInputWatts: nil, adapterRatedWatts: 96, batteryPowerWatts: nil, todayWh: 42.5, sessionWh: 12.1, sourceKind: .systemTotal),
+            fansAndSensors: .init(fans: .speeds([.init(actualRPM: 1400)]), cpuTemperatureCelsius: 52)
+        )
+        let summary = SystemMonitorFormatter.menuBarSummary(modules: [.cpu, .memory, .power, .fansAndSensors], snapshot: testSnapshot)
+        if !summary.contains("CPU 25%") || !summary.contains("内存 50%") || !summary.contains("18.4W") || !summary.contains("1,400 RPM") {
+            failures.append("menuBarSummary formatting mismatch: \(summary)")
+        }
+        if SystemMonitorFormatter.formatRate(2_097_152, compact: true) != "2.0 MB/s" {
+            failures.append("network rate formatting mismatch")
+        }
+        if SystemMonitorFormatter.formatWatts(18.4) != "18.4 W"
+            || SystemMonitorFormatter.formatEnergyShort(42.5) != "42.5 Wh"
+            || SystemMonitorFormatter.formatEnergyShort(240.0) != "0.24 度"
+            || SystemMonitorFormatter.formatEnergyKWh(42.5) != "0.043 度" {
+            failures.append("power or energy formatting mismatch")
+        }
+        if SystemMonitorFormatter.formatBattery(.noBattery).primary != "外接电源" {
+            failures.append("battery desktop formatting mismatch")
+        }
+
+        if let mJWatts = SystemMonitorReadings.energyToWatts(rawValue: 5_000, unit: "mJ", elapsedSeconds: 0.5), abs(mJWatts - 10.0) > 0.01 {
+            failures.append("mJ energy conversion mismatch: \(mJWatts)")
+        }
+        if let uJWatts = SystemMonitorReadings.energyToWatts(rawValue: 2_000_000, unit: "uJ", elapsedSeconds: 0.5), abs(uJWatts - 4.0) > 0.01 {
+            failures.append("uJ energy conversion mismatch: \(uJWatts)")
+        }
+        if let nJWatts = SystemMonitorReadings.energyToWatts(rawValue: 3_000_000_000, unit: "nJ", elapsedSeconds: 1.0), abs(nJWatts - 3.0) > 0.01 {
+            failures.append("nJ energy conversion mismatch: \(nJWatts)")
+        }
+        if SystemMonitorReadings.decodeSignedMilliAmps(NSNumber(value: UInt64(bitPattern: Int64(-1500)))) != -1500 {
+            failures.append("64-bit two's complement milliamp decoding failed")
+        }
+
+        var fakeDate = Date(timeIntervalSince1970: 1_700_000_000)
+        let energySuite = "quicktoggle.selftest.energy.\(UUID().uuidString)"
+        let energyDefaults = UserDefaults(suiteName: energySuite)!
+        defer { energyDefaults.removePersistentDomain(forName: energySuite) }
+        let tracker = DailyEnergyTracker(defaults: energyDefaults, persist: true, dateProvider: { fakeDate })
+        tracker.record(watts: 36.0, at: 100.0)
+        tracker.record(watts: 36.0, at: 110.0) // 36W * 10s / 3600 = 0.10 Wh
+        if abs(tracker.todayWh - 0.1) > 0.001 || abs(tracker.sessionWh - 0.1) > 0.001 {
+            failures.append("energy tracker trapezoidal integration failed: \(tracker.todayWh)")
+        }
+        tracker.record(watts: 36.0, at: 3710.0) // dt=3600s clamped to 30s -> +0.30 Wh
+        if abs(tracker.todayWh - 0.4) > 0.001 {
+            failures.append("energy tracker sleep gap clamping failed: \(tracker.todayWh)")
+        }
+        tracker.resetSession()
+        if tracker.sessionWh != 0 || abs(tracker.todayWh - 0.4) > 0.001 {
+            failures.append("energy tracker session reset altered todayWh")
+        }
+        let reloadedTracker = DailyEnergyTracker(defaults: energyDefaults, persist: false, dateProvider: { fakeDate })
+        if abs(reloadedTracker.todayWh - 0.4) > 0.001 {
+            failures.append("energy tracker persistence round-trip failed: \(reloadedTracker.todayWh)")
+        }
+        fakeDate = fakeDate.addingTimeInterval(86400)
+        tracker.record(watts: 20.0, at: 3720.0)
+        if tracker.todayWh != 0 {
+            failures.append("energy tracker did not reset on calendar rollover: \(tracker.todayWh)")
+        }
+
+        let screen = NSRect(x: 0, y: 0, width: 1440, height: 875)
+        let rightEdgeAnchor = NSRect(x: 1400, y: 876, width: 28, height: 24)
+        let panelFrame = StatusHoverGeometry.panelFrame(anchorRect: rightEdgeAnchor, panelSize: NSSize(width: 316, height: 240), visibleScreenFrame: screen)
+        if panelFrame.maxX > screen.maxX - 8 + 0.5 || panelFrame.minX < screen.minX + 8 - 0.5 {
+            failures.append("hover panel frame escaped visible screen bounds: \(panelFrame)")
+        }
+        if !StatusHoverGeometry.isPointInHoverRegion(NSPoint(x: rightEdgeAnchor.midX, y: rightEdgeAnchor.midY), anchorRect: rightEdgeAnchor, panelFrame: panelFrame) {
+            failures.append("hover region missed status anchor")
+        }
+        let bridgePoint = NSPoint(x: rightEdgeAnchor.midX, y: panelFrame.maxY + 2)
+        if !StatusHoverGeometry.isPointInHoverRegion(bridgePoint, anchorRect: rightEdgeAnchor, panelFrame: panelFrame) {
+            failures.append("hover region missed bridge corridor")
+        }
+        if !StatusHoverGeometry.isPointInHoverRegion(NSPoint(x: panelFrame.midX, y: panelFrame.midY), anchorRect: rightEdgeAnchor, panelFrame: panelFrame) {
+            failures.append("hover region missed panel interior")
+        }
+        if StatusHoverGeometry.isPointInHoverRegion(NSPoint(x: 100, y: 100), anchorRect: rightEdgeAnchor, panelFrame: panelFrame) {
+            failures.append("hover region falsely matched distant point")
         }
     }
 
@@ -9890,38 +11723,43 @@ private enum SelfTest {
     }
 }
 
-private let arguments = Set(CommandLine.arguments.dropFirst())
-if arguments.contains("--first-launch-reward-preview") {
-    exit(SelfTest.runFirstLaunchRewardSmoke(preview: true) ? 0 : 1)
-}
-if arguments.contains("--first-launch-reward-test") {
-    exit(SelfTest.runFirstLaunchRewardSmoke() ? 0 : 1)
-}
-if arguments.contains("--theme-gallery") {
-    _ = NSApplication.shared
-    exit(SelfTest.renderThemeGallery() ? 0 : 1)
-}
-if arguments.contains("--ui-smoke-test") {
-    _ = NSApplication.shared
-    exit(SelfTest.runInterfaceSmoke() ? 0 : 1)
-}
-if arguments.contains("--self-test") {
-    exit(SelfTest.run() ? 0 : 1)
-}
-if arguments.contains("--smoke-test") {
-    exit(SelfTest.runComponentSmoke() ? 0 : 1)
-}
-if arguments.contains("--perf-benchmark") {
-    _ = NSApplication.shared
-    SelfTest.runPerfBenchmark()
-    exit(0)
-}
-if arguments.contains("--idle-measure") {
-    SelfTest.runIdleMeasure()
-    exit(0)
-}
+@main
+private enum QuickToggleMain {
+    static func main() {
+        let arguments = Set(CommandLine.arguments.dropFirst())
+        if arguments.contains("--first-launch-reward-preview") {
+            exit(SelfTest.runFirstLaunchRewardSmoke(preview: true) ? 0 : 1)
+        }
+        if arguments.contains("--first-launch-reward-test") {
+            exit(SelfTest.runFirstLaunchRewardSmoke() ? 0 : 1)
+        }
+        if arguments.contains("--theme-gallery") {
+            _ = NSApplication.shared
+            exit(SelfTest.renderThemeGallery() ? 0 : 1)
+        }
+        if arguments.contains("--ui-smoke-test") {
+            _ = NSApplication.shared
+            exit(SelfTest.runInterfaceSmoke() ? 0 : 1)
+        }
+        if arguments.contains("--self-test") {
+            exit(SelfTest.run() ? 0 : 1)
+        }
+        if arguments.contains("--smoke-test") {
+            exit(SelfTest.runComponentSmoke() ? 0 : 1)
+        }
+        if arguments.contains("--perf-benchmark") {
+            _ = NSApplication.shared
+            SelfTest.runPerfBenchmark()
+            exit(0)
+        }
+        if arguments.contains("--idle-measure") {
+            SelfTest.runIdleMeasure()
+            exit(0)
+        }
 
-private let application = NSApplication.shared
-private let delegate = AppDelegate()
-application.delegate = delegate
-application.run()
+        let application = NSApplication.shared
+        let delegate = AppDelegate()
+        application.delegate = delegate
+        withExtendedLifetime(delegate) { application.run() }
+    }
+}

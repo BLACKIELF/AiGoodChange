@@ -24,7 +24,7 @@ if [[ ! "$BUILD_NUMBER" =~ ^[1-9][0-9]*$ ]]; then
     exit 2
 fi
 SOURCE_REVISION="$(git -C "$SCRIPT_DIR" rev-parse HEAD 2>/dev/null || echo unknown)"
-if [ "$SOURCE_REVISION" != "unknown" ] && ! git -C "$SCRIPT_DIR" diff --quiet HEAD -- QuickToggle.swift VERSION BUILD_NUMBER build.sh Assets; then
+if [ "$SOURCE_REVISION" != "unknown" ] && ! git -C "$SCRIPT_DIR" diff --quiet HEAD -- QuickToggle.swift SystemMonitorReadings.swift SystemMonitorUI.swift VERSION BUILD_NUMBER build.sh Assets; then
     SOURCE_REVISION="$SOURCE_REVISION-dirty"
 fi
 
@@ -40,7 +40,8 @@ mkdir -p "$BIN" "$RES" "$MODULE_CACHE_DIR"
 
 SWIFT_FLAGS=(
   -warnings-as-errors
-  -framework AppKit -framework Carbon -framework ApplicationServices -framework ServiceManagement
+  -framework AppKit -framework Carbon -framework ApplicationServices -framework ServiceManagement -framework IOKit
+  -framework IOBluetooth -framework CoreBluetooth
   -target "arm64-apple-macosx13.0"
 )
 case "$CONFIG" in
@@ -59,7 +60,7 @@ fi
 echo "→ 编译中（$CONFIG，版本 $VERSION build $BUILD_NUMBER）..."
 CLANG_MODULE_CACHE_PATH="$MODULE_CACHE_DIR" \
 SWIFT_MODULECACHE_PATH="$MODULE_CACHE_DIR" \
-/usr/bin/swiftc "$SCRIPT_DIR/QuickToggle.swift" "${SWIFT_FLAGS[@]}" \
+/usr/bin/swiftc "$SCRIPT_DIR/QuickToggle.swift" "$SCRIPT_DIR/SystemMonitorReadings.swift" "$SCRIPT_DIR/SystemMonitorUI.swift" "${SWIFT_FLAGS[@]}" \
   -o "$BIN/$EXECUTABLE_NAME"
 
 cat > "$APP/Contents/Info.plist" <<PLIST
@@ -77,6 +78,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundleExecutable</key><string>QuickToggle</string>
   <key>CFBundleIconFile</key><string>QuickToggleIcon</string>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
+  <key>NSBluetoothAlwaysUsageDescription</key><string>启用蓝牙监控后，轻唤会读取本机已连接且已配对的蓝牙设备。</string>
   <key>LSUIElement</key><true/>
   <key>NSHighResolutionCapable</key><true/>
 </dict>
