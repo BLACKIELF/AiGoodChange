@@ -16,17 +16,19 @@ AiGoodChange 让常用应用各有一组固定快捷键。需要哪个，按下�
 
 F3 适合总览桌面，⌘Tab 适合在应用间切换。经常来回使用的几个应用，可以交给 AiGoodChange。先把最常用的两三个设好，从下一次打开它们开始用。
 
-原名 QuickToggle（轻唤）。当前 macOS 正式版为 **AiGoodChange 1.0.1**。
+原名 QuickToggle（轻唤）。当前 macOS 正式版为 **AiGoodChange 4.0.0**。
 
 Windows 用户可使用 [Windows 1.0 预览版](https://github.com/BLACKIELF/AiGoodChange/releases/tag/v1.0.0-windows-preview.1)，提供 x64 与 ARM64 原生托盘程序，详见 [Windows 使用说明](windows/README.md)。下文为 macOS 版说明。
 
 详细说明与示例图见 [`docs/使用说明.md`](docs/使用说明.md)。
 
-## 当前源码更新
+## 4.0.0 更新要点
 
-访达可作为应用添加并自行录制快捷键；点击应用图标或名称可更换 App，保留原快捷键。窗口底部可选择 AiGoodBro 的 10 套主题，随 macOS 使用深浅色。
+访达可作为应用添加并自行录制快捷键；点击应用图标或名称可更换 App，保留原快捷键。窗口底部可选择 AiGoodBro 的 10 套主题，随 macOS 使用深浅色，并升级原生 Liquid Glass 液态玻璃质感。
 
-应用列表支持搜索、筛选、键盘导航及大列表更新；设置与帮助独立滚动。可手动或每天自动检查 GitHub 正式发行版，发现更新后由用户打开发行页下载。不会自动下载或安装。
+应用列表支持搜索、筛选、键盘导航及大列表更新；搜索框支持直接粘贴完整文件路径（`/` 或 `~/`）按回车在访达中定位，菜单栏提供「前往文件路径…」入口。设置与帮助独立滚动；可手动或每天自动检查 GitHub 正式发行版，发现更新后由用户打开发行页下载。不会自动下载或安装。
+
+打开轻唤主面板（默认快捷键 `⌘3`）或将鼠标悬停在菜单栏图标上，可查看内存、储存、实时上下行网速、功耗与用电（W / 今日 Wh / 度）和风扇转速（默认启用推荐五项，共 10 个模块可分别开关），菜单栏默认仅显示图标。支持一键跳转 Macs Fan Control 调速。
 
 变更见 [更新日志](CHANGELOG.md)，历史版本见 [1.0 说明](docs/releases/1.0.md)，开发和合并流程见 [贡献指南](CONTRIBUTING.md)。
 
@@ -40,7 +42,7 @@ open "build/preview/AiGoodChange.app"
 ## 下载与运行
 
 - Apple Silicon Mac，macOS 13 或更高版本。
-- 下载安装包：[AiGoodChange 1.0.1 macOS](https://github.com/BLACKIELF/AiGoodChange/releases/tag/v1.0.1)，选择 `AiGoodChange-1.0.1-macOS-arm64.zip`，核对同页的 `SHA256SUMS.txt` 后解压。
+- 下载安装包：[AiGoodChange 4.0.0 macOS](https://github.com/BLACKIELF/AiGoodChange/releases/tag/v4.0.0)，选择 `AiGoodChange-4.0.0-macOS-arm64.zip`，核对同页的 `SHA256SUMS.txt` 后解压。
 - 默认构建使用 ad-hoc 签名；若本机已有开发证书则复用该证书。构建产物未经 Apple 公证，不会自动安装到 `/Applications`。首次运行若被 Gatekeeper 拦截，请在“系统设置 > 隐私与安全性”中确认打开；不放心时请直接从源码构建。
 
 从源码构建需要 Xcode Command Line Tools：
@@ -83,7 +85,25 @@ open "build/AiGoodChange.app"
 
 主题：在窗口底部选择默认、GitHub 极客、WAICY 流彩、千里江山、故宫红墙、敦煌飞天、液态键帽、紫蓝流光、蒙特雷曙霞或青花瓷。主题单独保存在本机，不包含在配置导出 JSON 中。
 
-菜单栏包含：打开 AiGoodChange、呼出应用、启用/停用全部快捷键、辅助功能权限、导出/导入配置、状态与版本、退出。“设置与帮助”面板管理登录启动和权限，macOS 与应用快捷键参考默认收起。
+菜单栏包含打开 AiGoodChange、呼出应用、启用或停用全部快捷键、辅助功能权限、导出和导入配置、iCloud Drive 和 Google 云盘设置同步、状态与版本以及退出。“设置与帮助”面板管理登录启动和权限，macOS 与应用快捷键参考默认收起。
+
+录制快捷键时，按组合中的左 Shift 或右 Shift，即可分别绑定。例如，两个应用可分别使用「⌘ + 左 Shift + K」与「⌘ + 右 Shift + K」。仅按 Shift 不会录成快捷键。左右识别使用已有的辅助功能权限，远程软件需传递物理按键侧别。
+
+### 用 UU 切换键鼠
+
+先在 MacBook 的 UU 远程中连接 Studio。保持键盘和鼠标连接 MacBook，在轻唤菜单中选择「UU 远程键鼠切换 → 配置快捷键…」。如果 UU 已有快捷键，轻唤会保留它。按该键把现有远控画面切到前台，再按一次回到先前的本机应用。
+
+如果有多个远控画面，或轻唤缺少辅助功能权限，请用 UU 的「窗口」菜单选择目标显示屏。要固定当前画面的缩放，在 UU「控制中心 → 窗口」选择「实际大小 1:1」。
+
+### 在两台 Mac 之间同步设置
+
+两台 Mac 都需要使用支持设置同步的轻唤。如果选 iCloud Drive，先在两台开启 iCloud Drive。如果选 Google 云盘，先在两台登录桌面版 Google 云端硬盘，确保能在访达看到同一目录。[Apple iCloud Drive 说明](https://support.apple.com/zh-cn/118443) · [Google 云端硬盘 Mac 说明](https://support.google.com/drive/answer/12178485?hl=zh-Hans)
+
+1. 在第一台 Mac 的轻唤菜单栏选择「iCloud Drive 设置同步」或「Google 云盘设置同步」，再选「创建同步文件」，把 JSON 存进对应的云盘目录。
+2. 等文件出现在第二台 Mac，进入同一个同步菜单，选「下载并合并设置」并打开该文件。
+3. 以后改完设置，在那台 Mac 选择「上传本机设置」。待云盘完成同步，再在另一台 Mac 下载并合并。两台同时修改时，先确认云端版本和本机改动，再依次同步。
+
+两个云盘入口分别记住所选文件，建议两台 Mac 使用同一个入口和同一份文件。同步包含应用绑定、快捷键、未运行时打开的偏好、主题和列表或卡片布局。应用按标识符在本机查找，未安装的应用会跳过。两边独有的应用绑定、本机占用记录、全部快捷键的启停状态、登录项和权限会保留。
 
 ## 两次按键行为
 
@@ -126,7 +146,7 @@ bash selfcheck.sh
 - `package.sh`：在 `build/package/` 做 release 构建并打出分发 zip。
 - `selfcheck.sh`：构建、自检、冒烟和资源测量。
 - `CHANGELOG.md`：版本更新日志。
-- `Assets/QuickToggleIcon-0817v2.icns`：应用图标。
+- `Assets/GoodChange-icon-1030v1.icns`：应用图标。
 - `docs/使用说明.md`：中文详细说明。
 - `docs/screenshots/`：设置页示例图。
 - `docs/tweet/`：推文配图。
@@ -145,7 +165,7 @@ AiGoodChange 不上传应用列表或快捷键，不包含遥测或账号。更�
 
 AiGoodChange (formerly QuickToggle / 轻唤) is a lightweight, native macOS menu-bar utility for assigning global shortcuts to apps. Press once to reveal an app; press again to safely restore the previous state.
 
-The current stable macOS release is **AiGoodChange 1.0.1**.
+The current stable macOS release is **AiGoodChange 4.0.0**.
 
 ### Why AiGoodChange
 
@@ -156,7 +176,7 @@ AiGoodChange gives your frequent apps fixed shortcuts. Press an app’s shortcut
 ### Download and run
 
 - Apple Silicon Mac with macOS 13 or later.
-- Download `AiGoodChange-1.0.1-macOS-arm64.zip` from [AiGoodChange 1.0.1](https://github.com/BLACKIELF/AiGoodChange/releases/tag/v1.0.1) and verify it against `SHA256SUMS.txt` before extracting.
+- Download `AiGoodChange-4.0.0-macOS-arm64.zip` from [AiGoodChange 4.0.0](https://github.com/BLACKIELF/AiGoodChange/releases/tag/v4.0.0) and verify it against `SHA256SUMS.txt` before extracting.
 - Builds use ad-hoc signing unless a local development certificate is available. They are not Apple-notarized. It is not installed into `/Applications` automatically. If Gatekeeper blocks the first launch, explicitly allow it in System Settings > Privacy & Security, or build from source.
 
 Building from source requires Xcode Command Line Tools:
