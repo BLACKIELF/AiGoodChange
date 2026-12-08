@@ -5497,6 +5497,7 @@ private final class SettingsController: NSObject, NSSearchFieldDelegate, NSWindo
     private let statusDot = StatusDotView(frame: .zero)
     private let statusBanner = NSView()
     fileprivate let searchField = NSSearchField()
+    private let revealInFinder: (URL) -> Void
     fileprivate let scopeControl = NSSegmentedControl()
     fileprivate let layoutControl = NSSegmentedControl()
     private var renderedLayout: ApplicationLayout = .list
@@ -5545,8 +5546,12 @@ private final class SettingsController: NSObject, NSSearchFieldDelegate, NSWindo
     private lazy var bottomSpacerWidth: NSLayoutConstraint =
         bottomSpacer.widthAnchor.constraint(equalTo: bindingsStack.widthAnchor)
 
-    init(model: QuickToggleModel) {
+    init(
+        model: QuickToggleModel,
+        revealInFinder: @escaping (URL) -> Void = { NSWorkspace.shared.activateFileViewerSelecting([$0]) }
+    ) {
         self.model = model
+        self.revealInFinder = revealInFinder
         let visible = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
         let height = min(620, max(500, visible.height - 48))
         window = QuickToggleWindow(
@@ -5589,12 +5594,13 @@ private final class SettingsController: NSObject, NSSearchFieldDelegate, NSWindo
         }
     }
 
-    func show() {
+    func show(focusingSearch: Bool = false) {
         applyAccessibilityChrome()
         refresh()
         NSApp.activate(ignoringOtherApps: true)
         window.makeKeyAndOrderFront(nil)
         window.recalculateKeyViewLoop()
+        if focusingSearch { focusSearch() }
         model.systemMonitor.setWindowVisible(!window.isMiniaturized)
     }
 
@@ -5793,15 +5799,15 @@ private final class SettingsController: NSObject, NSSearchFieldDelegate, NSWindo
         let listHeader = horizontalStack([listTitle, countLabel, listHeaderSpacer, layoutControl, addButton], spacing: 8)
         listHeader.alignment = .centerY
 
-        searchField.placeholderString = "搜索应用或快捷键"
+        searchField.placeholderString = "搜索应用、快捷键或粘贴文件路径"
         searchField.font = .systemFont(ofSize: 12.5)
         searchField.delegate = self
         searchField.sendsSearchStringImmediately = true
         searchField.isBezeled = false
         searchField.drawsBackground = false
         searchField.focusRingType = .none
-        searchField.setAccessibilityLabel("搜索应用或快捷键")
-        searchField.toolTip = "按 ⌘F 搜索应用名称或快捷键"
+        searchField.setAccessibilityLabel("搜索应用、快捷键或前往文件路径")
+        searchField.toolTip = "⌘F 聚焦搜索框。粘贴完整文件路径后，按回车在访达中显示。"
         searchField.setContentHuggingPriority(.defaultLow, for: .horizontal)
         let searchContainer = GlassCardView(frame: .zero)
         searchContainer.cornerRadius = 9
@@ -6407,6 +6413,56 @@ private final class SettingsController: NSObject, NSSearchFieldDelegate, NSWindo
         listScroll.reflectScrolledClipView(listScroll.contentView)
     }
 
+    func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+        guard control === searchField,
+              commandSelector == #selector(NSResponder.insertNewline(_:)),
+              !textView.hasMarkedText() else { return false }
+        return submitFinderPath(textView.string)
+    }
+
+    private static func finderURL(for input: String) -> URL? {
+        let path = input.trimmingCharacters(in: .newlines)
+        guard path.hasPrefix("/") || path.hasPrefix("~/"),
+              path.rangeOfCharacter(from: .newlines) == nil,
+              !path.utf8.contains(0) else { return nil }
+        let absolutePath = path.hasPrefix("~/") ? (path as NSString).expandingTildeInPath : path
+        return URL(fileURLWithPath: absolutePath, isDirectory: absolutePath.hasSuffix("/"))
+    }
+
+    @discardableResult
+    private func submitFinderPath(_ input: String) -> Bool {
+        guard let url = Self.finderURL(for: input) else { return false }
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            model.reportStatus("找不到此路径，或没有访问权限。", tone: .error)
+            return true
+        }
+        window.makeFirstResponder(nil)
+        searchField.stringValue = ""
+        changeScope()
+        window.close()
+        revealInFinder(url)
+        return true
+    }
+
+    @objc private func revealFinderPath() {
+        submitFinderPath(searchField.currentEditor()?.string ?? searchField.stringValue)
+    }
+
+    private func makeFinderPathResult(_ url: URL) -> NSView {
+        let name = NSTextField(labelWithString: url.lastPathComponent)
+        name.font = .systemFont(ofSize: 14, weight: .semibold)
+        name.lineBreakMode = .byTruncatingMiddle
+        name.toolTip = url.path
+        let button = NSButton(title: "在访达中显示", target: self, action: #selector(revealFinderPath))
+        button.setAccessibilityHelp("按回车也能在访达中显示此路径。")
+        let result = verticalStack([name, button], spacing: 10)
+        result.alignment = .centerX
+        let container = NSView()
+        pin(result, inside: container, insets: NSEdgeInsets(top: 28, left: 20, bottom: 24, right: 20))
+        name.widthAnchor.constraint(lessThanOrEqualTo: result.widthAnchor).isActive = true
+        return container
+    }
+
     @objc fileprivate func changeScope() {
         rebuildBindingRows()
         listScroll.contentView.scroll(to: .zero)
@@ -6531,10 +6587,17 @@ private final class SettingsController: NSObject, NSSearchFieldDelegate, NSWindo
         addButton.title = scope == .occupied ? "添加占用…" : "添加应用…"
         addButton.setAccessibilityLabel(scope == .occupied ? "添加占用记录" : "添加目标应用")
         addButton.setAccessibilityHelp(scope == .occupied ? "记录其他软件已占用的组合，自动分配时会避开。" : "打开已安装应用列表；添加后自动分配一个可用的数字快捷键。")
-        let rows = ApplicationListFilter.rows(bindings: model.bindings, occupied: model.occupiedHotKeys, scope: scope, query: searchField.stringValue)
+        let pathURL = Self.finderURL(for: searchField.stringValue)
+        let rows = pathURL == nil
+            ? ApplicationListFilter.rows(bindings: model.bindings, occupied: model.occupiedHotKeys, scope: scope, query: searchField.stringValue)
+            : []
         listTitle.stringValue = scope == .occupied ? "占用记录" : (scope == .needsShortcut ? "待设置快捷键" : "我的应用")
         let total = scope == .occupied ? model.occupiedHotKeys.count : model.bindings.count
         countLabel.stringValue = rows.count == total ? "\(total) 项" : "\(rows.count) / \(total) 项"
+        if pathURL != nil {
+            listTitle.stringValue = "文件路径"
+            countLabel.stringValue = ""
+        }
 
         // Build the desired view sequence, reusing cached rows for bindings
         // whose value is unchanged (rows are expensive: views, icon, control
@@ -6543,7 +6606,11 @@ private final class SettingsController: NSObject, NSSearchFieldDelegate, NSWindo
         var desired: [NSView] = []
         var freshViews: [NSView] = []
         var nextCache: [UUID: (row: BindingActionRow, binding: AppBinding, widthConstraint: NSLayoutConstraint)] = [:]
-        if rows.isEmpty {
+        if let pathURL {
+            let result = makeFinderPathResult(pathURL)
+            desired.append(result)
+            freshViews.append(result)
+        } else if rows.isEmpty {
             let isFirstUse = scope == .all && model.bindings.isEmpty && searchField.stringValue.isEmpty
             let card = isFirstUse ? makeWelcomeCard() : makeFilteredEmptyState(scope: scope)
             desired.append(card)
@@ -7726,6 +7793,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
     private func populateStatusMenu(_ menu: NSMenu) {
         menu.removeAllItems()
         addMenuItem("打开 AiGoodChange", action: #selector(showSettingsAction), key: ",", to: menu)
+        addMenuItem("前往文件路径…", action: #selector(showFinderPathAction), to: menu)
         let state = NSMenuItem(title: model.previewMode ? "界面预览 · 配置副本" : (model.isEnabled ? "\(model.registeredShortcutCount) 个应用快捷键已注册" : "应用快捷键已暂停"), action: nil, keyEquivalent: "")
         state.isEnabled = false
         menu.addItem(state)
@@ -7822,7 +7890,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         menu.addItem(syncItem)
     }
 
-    private func showSettings() {
+    private func showSettings(focusingSearch: Bool = false) {
         if settings?.window.isVisible != true,
            let frontmost = NSWorkspace.shared.frontmostApplication,
            frontmost.processIdentifier != ProcessInfo.processInfo.processIdentifier {
@@ -7839,7 +7907,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
                 }
             }
         }
-        settings?.show()
+        settings?.show(focusingSearch: focusingSearch)
     }
 
     private func releaseSettings() {
@@ -7851,7 +7919,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
 
     private func toggleSettings() {
         guard let window = settings?.window, window.isVisible else {
-            showSettings()
+            showSettings(focusingSearch: true)
             return
         }
 
@@ -7869,6 +7937,10 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         recoverHotKeysIfNeeded()
         showSettings()
     }
+    @objc private func showFinderPathAction() {
+        showSettings(focusingSearch: true)
+    }
+
     @objc private func configureUURemoteInputAction() {
         let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: UURemoteInput.bundleIdentifier)
         let bindingID = model.configureUURemoteInput(at: url)
@@ -11672,7 +11744,46 @@ private enum SelfTest {
         print(failures.isEmpty ? "Interface layout smoke passed (560/640/1080 widths)" : "Interface layout smoke failed")
         let welcomePassed = checkFirstUseWelcomeCard()
         let rewardPassed = runFirstLaunchRewardSmoke()
-        return failures.isEmpty && welcomePassed && rewardPassed
+        let finderPathPassed = checkFinderPathSearch()
+        return failures.isEmpty && welcomePassed && rewardPassed && finderPathPassed
+    }
+
+    private static func checkFinderPathSearch() -> Bool {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("qt-finder-path-\(UUID().uuidString)")
+        let document = root.appendingPathComponent("主创 团队简历.docx")
+        let fm = FileManager.default
+        do {
+            try fm.createDirectory(at: root, withIntermediateDirectories: false)
+            try Data().write(to: document)
+        } catch {
+            print("FAIL: Finder path fixture: \(error)")
+            return false
+        }
+        defer { try? fm.removeItem(at: root) }
+
+        let model = QuickToggleModel(diagnosticMode: true)
+        defer { model.close() }
+        var revealed: [URL] = []
+        let controller = SettingsController(model: model, revealInFinder: { revealed.append($0) })
+        let fieldEditor = NSTextView()
+        func submit(_ text: String) -> Bool {
+            controller.searchField.stringValue = text
+            fieldEditor.string = text
+            controller.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: controller.searchField))
+            return controller.control(controller.searchField, textView: fieldEditor, doCommandBy: #selector(NSResponder.insertNewline(_:)))
+        }
+
+        let normalSearchPassed = !submit("访达") && revealed.isEmpty
+        let missingPathPassed = submit(root.appendingPathComponent("缺失.docx").path)
+            && revealed.isEmpty && model.statusMessage.contains("找不到此路径")
+            && descendantButton(in: controller.bindingsStack, titled: "在访达中显示") != nil
+        let validPathPassed = submit(document.path) && revealed.map(\.path) == [document.path]
+            && controller.searchField.stringValue.isEmpty
+        let homePathPassed = submit("~/") && revealed.last?.path == NSHomeDirectory()
+        let passed = normalSearchPassed && missingPathPassed && validPathPassed && homePathPassed
+        print(passed ? "Finder path search passed (normal search, missing, Chinese/spaces, home)"
+              : "FAIL: Finder path search (normal=\(normalSearchPassed), missing=\(missingPathPassed), file=\(validPathPassed), home=\(homePathPassed))")
+        return passed
     }
 
     private static func checkFirstUseWelcomeCard() -> Bool {
