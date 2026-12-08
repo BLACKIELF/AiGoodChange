@@ -16,17 +16,17 @@ AiGoodChange 让常用应用各有一组固定快捷键。需要哪个，按下�
 
 F3 适合总览桌面，⌘Tab 适合在应用间切换。经常来回使用的几个应用，可以交给 AiGoodChange。先把最常用的两三个设好，从下一次打开它们开始用。
 
-原名 QuickToggle（轻唤）。当前 macOS 正式版为 **AiGoodChange 1.0.2**。
+原名 QuickToggle（轻唤）。当前 macOS 正式版为 **AiGoodChange 4.0.0**。
 
 Windows 用户可使用 [Windows 1.0 预览版](https://github.com/BLACKIELF/AiGoodChange/releases/tag/v1.0.0-windows-preview.1)，提供 x64 与 ARM64 原生托盘程序，详见 [Windows 使用说明](windows/README.md)。下文为 macOS 版说明。
 
 详细说明与示例图见 [`docs/使用说明.md`](docs/使用说明.md)。
 
-## 1.0.2 更新要点
+## 4.0.0 更新要点
 
 访达可作为应用添加并自行录制快捷键；点击应用图标或名称可更换 App，保留原快捷键。窗口底部可选择 AiGoodBro 的 10 套主题，随 macOS 使用深浅色，并升级原生 Liquid Glass 液态玻璃质感。
 
-应用列表支持搜索、筛选、键盘导航及大列表更新；设置与帮助独立滚动。可手动或每天自动检查 GitHub 正式发行版，发现更新后由用户打开发行页下载。不会自动下载或安装。
+应用列表支持搜索、筛选、键盘导航及大列表更新；搜索框支持直接粘贴完整文件路径（`/` 或 `~/`）按回车在访达中定位，菜单栏提供「前往文件路径…」入口。设置与帮助独立滚动；可手动或每天自动检查 GitHub 正式发行版，发现更新后由用户打开发行页下载。不会自动下载或安装。
 
 打开轻唤主面板（默认快捷键 `⌘3`）或将鼠标悬停在菜单栏图标上，可查看内存、储存、实时上下行网速、功耗与用电（W / 今日 Wh / 度）和风扇转速（默认启用推荐五项，共 10 个模块可分别开关），菜单栏默认仅显示图标。支持一键跳转 Macs Fan Control 调速。
 
@@ -42,7 +42,7 @@ open "build/preview/AiGoodChange.app"
 ## 下载与运行
 
 - Apple Silicon Mac，macOS 13 或更高版本。
-- 下载安装包：[AiGoodChange 1.0.2 macOS](https://github.com/BLACKIELF/AiGoodChange/releases/tag/v1.0.2)，选择 `AiGoodChange-1.0.2-macOS-arm64.zip`，核对同页的 `SHA256SUMS.txt` 后解压。
+- 下载安装包：[AiGoodChange 4.0.0 macOS](https://github.com/BLACKIELF/AiGoodChange/releases/tag/v4.0.0)，选择 `AiGoodChange-4.0.0-macOS-arm64.zip`，核对同页的 `SHA256SUMS.txt` 后解压。
 - 默认构建使用 ad-hoc 签名；若本机已有开发证书则复用该证书。构建产物未经 Apple 公证，不会自动安装到 `/Applications`。首次运行若被 Gatekeeper 拦截，请在“系统设置 > 隐私与安全性”中确认打开；不放心时请直接从源码构建。
 
 从源码构建需要 Xcode Command Line Tools：
@@ -165,7 +165,7 @@ AiGoodChange 不上传应用列表或快捷键，不包含遥测或账号。更�
 
 AiGoodChange (formerly QuickToggle / 轻唤) is a lightweight, native macOS menu-bar utility for assigning global shortcuts to apps. Press once to reveal an app; press again to safely restore the previous state.
 
-The current stable macOS release is **AiGoodChange 1.0.2**.
+The current stable macOS release is **AiGoodChange 4.0.0**.
 
 ### Why AiGoodChange
 
@@ -176,7 +176,7 @@ AiGoodChange gives your frequent apps fixed shortcuts. Press an app’s shortcut
 ### Download and run
 
 - Apple Silicon Mac with macOS 13 or later.
-- Download `AiGoodChange-1.0.2-macOS-arm64.zip` from [AiGoodChange 1.0.2](https://github.com/BLACKIELF/AiGoodChange/releases/tag/v1.0.2) and verify it against `SHA256SUMS.txt` before extracting.
+- Download `AiGoodChange-4.0.0-macOS-arm64.zip` from [AiGoodChange 4.0.0](https://github.com/BLACKIELF/AiGoodChange/releases/tag/v4.0.0) and verify it against `SHA256SUMS.txt` before extracting.
 - Builds use ad-hoc signing unless a local development certificate is available. They are not Apple-notarized. It is not installed into `/Applications` automatically. If Gatekeeper blocks the first launch, explicitly allow it in System Settings > Privacy & Security, or build from source.
 
 Building from source requires Xcode Command Line Tools:
