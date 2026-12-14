@@ -24,8 +24,11 @@ if [[ ! "$BUILD_NUMBER" =~ ^[1-9][0-9]*$ ]]; then
     exit 2
 fi
 SOURCE_REVISION="$(git -C "$SCRIPT_DIR" rev-parse HEAD 2>/dev/null || echo unknown)"
-if [ "$SOURCE_REVISION" != "unknown" ] && ! git -C "$SCRIPT_DIR" diff --quiet HEAD -- QuickToggle.swift SystemMonitorReadings.swift SystemMonitorUI.swift VERSION BUILD_NUMBER build.sh Assets; then
-    SOURCE_REVISION="$SOURCE_REVISION-dirty"
+if [ "$SOURCE_REVISION" != "unknown" ]; then
+    if ! git -C "$SCRIPT_DIR" diff --quiet HEAD -- QuickToggle.swift SystemMonitorReadings.swift SystemMonitorUI.swift DashboardStylesUI.swift FanControl.swift VERSION BUILD_NUMBER build.sh Assets \
+       || [ -n "$(git -C "$SCRIPT_DIR" status --porcelain --untracked-files=all -- QuickToggle.swift SystemMonitorReadings.swift SystemMonitorUI.swift DashboardStylesUI.swift FanControl.swift VERSION BUILD_NUMBER build.sh Assets)" ]; then
+        SOURCE_REVISION="$SOURCE_REVISION-dirty"
+    fi
 fi
 
 CONFIG="debug"
@@ -60,7 +63,7 @@ fi
 echo "→ 编译中（$CONFIG，版本 $VERSION build $BUILD_NUMBER）..."
 CLANG_MODULE_CACHE_PATH="$MODULE_CACHE_DIR" \
 SWIFT_MODULECACHE_PATH="$MODULE_CACHE_DIR" \
-/usr/bin/swiftc "$SCRIPT_DIR/QuickToggle.swift" "$SCRIPT_DIR/SystemMonitorReadings.swift" "$SCRIPT_DIR/SystemMonitorUI.swift" "${SWIFT_FLAGS[@]}" \
+/usr/bin/swiftc "$SCRIPT_DIR/QuickToggle.swift" "$SCRIPT_DIR/SystemMonitorReadings.swift" "$SCRIPT_DIR/SystemMonitorUI.swift" "$SCRIPT_DIR/DashboardStylesUI.swift" "$SCRIPT_DIR/FanControl.swift" "${SWIFT_FLAGS[@]}" \
   -o "$BIN/$EXECUTABLE_NAME"
 
 cat > "$APP/Contents/Info.plist" <<PLIST
