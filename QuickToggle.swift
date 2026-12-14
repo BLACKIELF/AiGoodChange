@@ -3644,9 +3644,13 @@ final class SystemMonitor: SystemMonitorControlling {
     private static let hoverPopoverKey = "quickToggle.systemMonitor.hoverPopover"
     private static let modulesKey = "quickToggle.systemMonitor.modules"
     private static let comparisonTimeZoneKey = "quickToggle.systemMonitor.comparisonTimeZone"
+    private static let electricityBillingModeKey = "quickToggle.systemMonitor.electricityBillingMode"
+    private static let electricityBaseRateKey = "quickToggle.systemMonitor.electricityBaseRate"
 
     private let writableDefaults: UserDefaults?
+    private let tracksEnergyInBackground: Bool
     private let sampleQueue = DispatchQueue(label: "com.quicktoggle.systemMonitor", qos: .utility)
+    private let energyTracker: DailyEnergyTracker
     private let sampler: SystemMonitorSampler
 
     private(set) var isEnabled: Bool
@@ -3654,6 +3658,7 @@ final class SystemMonitor: SystemMonitorControlling {
     private(set) var showsHoverPopover: Bool
     private(set) var enabledModules: Set<SystemMonitorModule>
     private(set) var comparisonTimeZoneID: String
+    private(set) var electricityBillingPlan: SystemMonitorReadings.ElectricityBillingPlan
     private(set) var snapshot: SystemMonitorReadings.Snapshot?
     private(set) var history = SystemMonitorReadings.History()
     var onChange: (() -> Void)?
@@ -3662,13 +3667,17 @@ final class SystemMonitor: SystemMonitorControlling {
     private var popoverVisible = false
     private var timer: Timer?
     private var warmupTimer: Timer?
+    private var backgroundPowerTimer: Timer?
     private var isReading = false
+    private var isBackgroundReading = false
     private var generation = 0
 
     init(defaults: UserDefaults?, persist: Bool) {
         writableDefaults = persist ? defaults : nil
-        let energyTracker = DailyEnergyTracker(defaults: defaults, persist: persist)
-        sampler = SystemMonitorSampler(energyTracker: energyTracker)
+        tracksEnergyInBackground = persist
+        let tracker = DailyEnergyTracker(defaults: defaults, persist: persist)
+        energyTracker = tracker
+        sampler = SystemMonitorSampler(energyTracker: tracker)
         isEnabled = defaults?.object(forKey: Self.enabledKey) as? Bool ?? true
         showsMenuValues = defaults?.bool(forKey: Self.menuValuesKey) ?? false
         if let storedHover = defaults?.object(forKey: Self.hoverPopoverKey) as? Bool {
@@ -3683,6 +3692,15 @@ final class SystemMonitor: SystemMonitorControlling {
         }
         let storedTimeZoneID = defaults?.string(forKey: Self.comparisonTimeZoneKey) ?? "UTC"
         comparisonTimeZoneID = TimeZone(identifier: storedTimeZoneID) == nil ? "UTC" : storedTimeZoneID
+        let storedModeRaw = defaults?.string(forKey: Self.electricityBillingModeKey)
+        let mode = storedModeRaw.flatMap(SystemMonitorReadings.ElectricityBillingMode.init(rawValue:)) ?? .residentialTiered
+        let storedRate = (defaults?.object(forKey: Self.electricityBaseRateKey) as? NSNumber)?.doubleValue
+            ?? SystemMonitorReadings.ElectricityBillingPlan.defaultBaseRate
+        electricityBillingPlan = SystemMonitorReadings.ElectricityBillingPlan(mode: mode, baseRatePerKWh: storedRate)
+    }
+
+    var energyBillingSummary: SystemMonitorReadings.EnergyBillingSummary {
+        energyTracker.billingSummary(billingPlan: electricityBillingPlan, currentWatts: snapshot?.power?.primaryWatts)
     }
 
     func setEnabled(_ enabled: Bool) {
@@ -3714,6 +3732,65 @@ final class SystemMonitor: SystemMonitorControlling {
         writableDefaults?.set(comparisonTimeZoneID, forKey: Self.comparisonTimeZoneKey)
         updateSampling(forceImmediateRead: true)
         onChange?()
+    }
+
+    func setElectricityBillingMode(_ mode: SystemMonitorReadings.ElectricityBillingMode) {
+        let next = SystemMonitorReadings.ElectricityBillingPlan(mode: mode, baseRatePerKWh: electricityBillingPlan.baseRatePerKWh)
+        guard next != electricityBillingPlan else { return }
+        electricityBillingPlan = next
+        writableDefaults?.set(next.mode.rawValue, forKey: Self.electricityBillingModeKey)
+        refreshPowerSnapshotPlan()
+        onChange?()
+    }
+
+    func setElectricityBaseRate(_ rate: Double) {
+        let next = SystemMonitorReadings.ElectricityBillingPlan(mode: electricityBillingPlan.mode, baseRatePerKWh: rate)
+        guard next != electricityBillingPlan else { return }
+        electricityBillingPlan = next
+        writableDefaults?.set(next.baseRatePerKWh, forKey: Self.electricityBaseRateKey)
+        refreshPowerSnapshotPlan()
+        onChange?()
+    }
+
+    func resetCurrentMonthEnergy() {
+        energyTracker.resetCurrentMonth()
+        refreshPowerSnapshotPlan()
+        updateSampling(forceImmediateRead: true)
+        onChange?()
+    }
+
+    private func refreshPowerSnapshotPlan() {
+        guard let current = snapshot, let power = current.power else { return }
+        let summary = energyTracker.billingSummary(billingPlan: electricityBillingPlan, currentWatts: power.primaryWatts)
+        let updatedPower = SystemMonitorReadings.PowerUsage(
+            systemWatts: power.systemWatts,
+            cpuWatts: power.cpuWatts,
+            gpuWatts: power.gpuWatts,
+            aneWatts: power.aneWatts,
+            adapterInputWatts: power.adapterInputWatts,
+            adapterRatedWatts: power.adapterRatedWatts,
+            batteryPowerWatts: power.batteryPowerWatts,
+            todayWh: summary.todayWh,
+            sessionWh: energyTracker.sessionWh,
+            monthWh: summary.monthWh,
+            estimatedMonthWh: summary.estimatedMonthWh,
+            recordedDaysInMonth: summary.recordedDaysInMonth,
+            billingPlan: electricityBillingPlan,
+            sourceKind: power.sourceKind
+        )
+        snapshot = SystemMonitorReadings.Snapshot(
+            cpu: current.cpu,
+            gpu: current.gpu,
+            memory: current.memory,
+            storage: current.storage,
+            network: current.network,
+            power: updatedPower,
+            fansAndSensors: current.fansAndSensors,
+            battery: current.battery,
+            bluetooth: current.bluetooth,
+            timeZones: current.timeZones,
+            needsWarmup: current.needsWarmup
+        )
     }
 
     func setModule(_ module: SystemMonitorModule, enabled: Bool) {
@@ -3773,7 +3850,9 @@ final class SystemMonitor: SystemMonitorControlling {
     func stopAllSampling() {
         windowVisible = false
         popoverVisible = false
-        invalidateTimers()
+        stopBackgroundPowerTimer()
+        invalidateActiveTimers(preserveEnergySession: false)
+        energyTracker.flush()
     }
 
     private func persistModules() {
@@ -3781,7 +3860,7 @@ final class SystemMonitor: SystemMonitorControlling {
         writableDefaults?.set(raw, forKey: Self.modulesKey)
     }
 
-    private func invalidateTimers() {
+    private func invalidateActiveTimers(preserveEnergySession: Bool) {
         generation &+= 1
         timer?.invalidate()
         timer = nil
@@ -3791,24 +3870,61 @@ final class SystemMonitor: SystemMonitorControlling {
         snapshot = nil
         history = SystemMonitorReadings.History()
         sampleQueue.async { [sampler] in
-            sampler.reset()
+            sampler.reset(preserveEnergySession: preserveEnergySession)
+        }
+    }
+
+    private func stopBackgroundPowerTimer() {
+        backgroundPowerTimer?.invalidate()
+        backgroundPowerTimer = nil
+        isBackgroundReading = false
+    }
+
+    private func startBackgroundPowerTimerIfNeeded() {
+        guard backgroundPowerTimer == nil else { return }
+        let bg = Timer(timeInterval: 15.0, repeats: true) { [weak self] _ in
+            self?.readBackgroundPower()
+        }
+        bg.tolerance = 5.0
+        backgroundPowerTimer = bg
+        RunLoop.main.add(bg, forMode: .common)
+    }
+
+    private func readBackgroundPower() {
+        guard !isBackgroundReading, backgroundPowerTimer != nil, timer == nil else { return }
+        isBackgroundReading = true
+        sampleQueue.async { [weak self, sampler] in
+            sampler.sampleBackgroundPower()
+            DispatchQueue.main.async { [weak self] in
+                self?.isBackgroundReading = false
+            }
         }
     }
 
     private func updateSampling(forceImmediateRead: Bool = false) {
-        let shouldSample = isEnabled && !enabledModules.isEmpty && (windowVisible || popoverVisible || showsMenuValues)
-        guard shouldSample else {
-            invalidateTimers()
+        let shouldSampleActive = isEnabled && !enabledModules.isEmpty && (windowVisible || popoverVisible || showsMenuValues)
+        if shouldSampleActive {
+            stopBackgroundPowerTimer()
+            if timer == nil {
+                let timer = Timer(timeInterval: 2.0, repeats: true) { [weak self] _ in self?.read() }
+                timer.tolerance = 0.4
+                self.timer = timer
+                RunLoop.main.add(timer, forMode: .common)
+                read()
+            } else if forceImmediateRead {
+                read()
+            }
             return
         }
-        if timer == nil {
-            let timer = Timer(timeInterval: 2.0, repeats: true) { [weak self] _ in self?.read() }
-            timer.tolerance = 0.3
-            self.timer = timer
-            RunLoop.main.add(timer, forMode: .common)
-            read()
-        } else if forceImmediateRead {
-            read()
+
+        let shouldTrackPowerInBackground = tracksEnergyInBackground && isEnabled && enabledModules.contains(.power)
+        if timer != nil || snapshot != nil {
+            invalidateActiveTimers(preserveEnergySession: shouldTrackPowerInBackground)
+        }
+        if shouldTrackPowerInBackground {
+            startBackgroundPowerTimerIfNeeded()
+        } else {
+            stopBackgroundPowerTimer()
         }
     }
 
@@ -3830,12 +3946,14 @@ final class SystemMonitor: SystemMonitorControlling {
         isReading = true
         let expectedGeneration = generation
         let timeZoneID = comparisonTimeZoneID
+        let billingPlan = electricityBillingPlan
         sampleQueue.async { [weak self, sampler] in
-            let sampled = sampler.sample(modules: modules, comparisonTimeZoneID: timeZoneID)
+            let sampled = sampler.sample(modules: modules, comparisonTimeZoneID: timeZoneID, billingPlan: billingPlan)
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.generation == expectedGeneration, self.timer != nil else { return }
                 self.isReading = false
-                if modules.contains(.timeZones), timeZoneID != self.comparisonTimeZoneID {
+                if (modules.contains(.timeZones) && timeZoneID != self.comparisonTimeZoneID)
+                    || (modules.contains(.power) && billingPlan != self.electricityBillingPlan) {
                     self.read()
                     return
                 }
@@ -3860,6 +3978,7 @@ final class SystemMonitor: SystemMonitorControlling {
     deinit {
         timer?.invalidate()
         warmupTimer?.invalidate()
+        backgroundPowerTimer?.invalidate()
     }
 }
 
@@ -5636,7 +5755,7 @@ private final class SettingsController: NSObject, NSSearchFieldDelegate, NSWindo
     }
 
     func refresh() {
-        refreshSystemMonitor()
+        refreshSystemMonitor(forceDashboard: true, forcePreferences: true)
         themePicker.selectItem(at: ThemeCatalog.bundled.firstIndex { $0.id == model.themeIdentifier } ?? 0)
         layoutControl.selectedSegment = model.applicationLayout == .cards ? 0 : 1
         var restoredFocusScrollTarget: BindingActionRow?
@@ -6278,6 +6397,17 @@ private final class SettingsController: NSObject, NSSearchFieldDelegate, NSWindo
         monitorPreferencesView.onComparisonTimeZoneChanged = { [weak self] identifier in
             self?.model.systemMonitor.setComparisonTimeZoneID(identifier)
         }
+        monitorPreferencesView.onElectricityModeChanged = { [weak self] mode in
+            self?.model.systemMonitor.setElectricityBillingMode(mode)
+        }
+        monitorPreferencesView.onElectricityBaseRateChanged = { [weak self] rate in
+            self?.model.systemMonitor.setElectricityBaseRate(rate)
+        }
+        monitorPreferencesView.onResetMonthlyEnergy = { [weak self] in
+            guard let self else { return }
+            self.model.systemMonitor.resetCurrentMonthEnergy()
+            self.model.reportStatus("已清空本月累计用电量与电费统计。")
+        }
         monitorPreferencesView.onApplyRecommendedPreset = { [weak self] in
             self?.model.systemMonitor.applyRecommendedPreset()
         }
@@ -6290,15 +6420,17 @@ private final class SettingsController: NSObject, NSSearchFieldDelegate, NSWindo
         return monitorPreferencesView
     }
 
-    func refreshSystemMonitor() {
+    func refreshSystemMonitor(forceDashboard: Bool = false, forcePreferences: Bool = false) {
         let monitor = model.systemMonitor
-        monitorPreferencesView.refresh(monitor: monitor)
+        if forcePreferences || preferencesPanel?.sheetParent != nil {
+            monitorPreferencesView.refresh(monitor: monitor)
+        }
         let hideCard = !monitor.isEnabled
         if monitorDashboardView.isHidden != hideCard {
             monitorDashboardView.isHidden = hideCard
             window.recalculateKeyViewLoop()
         }
-        if !hideCard {
+        if !hideCard && (forceDashboard || (window.isVisible && !window.isMiniaturized)) {
             monitorDashboardView.refresh(monitor: monitor)
         }
     }
@@ -6398,7 +6530,10 @@ private final class SettingsController: NSObject, NSSearchFieldDelegate, NSWindo
     }
 
     func windowDidDeminiaturize(_ notification: Notification) {
-        if notification.object as? NSWindow === window { model.systemMonitor.setWindowVisible(true) }
+        if notification.object as? NSWindow === window {
+            refreshSystemMonitor(forceDashboard: true)
+            model.systemMonitor.setWindowVisible(true)
+        }
     }
 
     private func focusSearch() {
@@ -7442,7 +7577,7 @@ private final class SettingsController: NSObject, NSSearchFieldDelegate, NSWindo
             memory: .init(usedBytes: 44_500_000_000, totalBytes: 64_000_000_000, compressedBytes: 3_800_000_000, wiredBytes: 6_200_000_000),
             storage: .init(usedBytes: 454_000_000_000, totalBytes: 995_000_000_000),
             network: .init(downloadBytesPerSecond: 2_516_582, uploadBytesPerSecond: 327_680, interfaceName: "en0"),
-            power: .init(systemWatts: 18.4, cpuWatts: 6.2, gpuWatts: 2.1, aneWatts: 0.3, adapterInputWatts: nil, adapterRatedWatts: 96, batteryPowerWatts: 38.2, todayWh: 42.5, sessionWh: 12.1, sourceKind: .systemTotal),
+            power: .init(systemWatts: 18.4, cpuWatts: 6.2, gpuWatts: 2.1, aneWatts: 0.3, adapterInputWatts: nil, adapterRatedWatts: 96, batteryPowerWatts: 38.2, todayWh: 1240.0, sessionWh: 210.0, monthWh: 18_450.0, estimatedMonthWh: 46_200.0, recordedDaysInMonth: 12, sourceKind: .systemTotal),
             fansAndSensors: .init(fans: .speeds([.init(actualRPM: 1333, minRPM: 1200, maxRPM: 5600), .init(actualRPM: 1332, minRPM: 1200, maxRPM: 5600)]), cpuTemperatureCelsius: 54),
             battery: .present(.init(percentage: 86, isCharging: true, isOnAC: true, minutesRemaining: 28, watts: 38.2, adapterRatedWatts: 96)),
             bluetooth: .connected(["AirPods Pro", "MX Master 3S"]),
@@ -7986,6 +8121,21 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         }
 
         sub.addItem(.separator())
+        if monitor.isEnabled && monitor.enabledModules.contains(.power) {
+            let billing = monitor.energyBillingSummary
+            let monthText = SystemMonitorFormatter.formatMonthlyKWh(billing.monthWh)
+            let monthCost = SystemMonitorFormatter.formatCurrency(billing.monthCost)
+            let estText = SystemMonitorFormatter.formatMonthlyKWh(billing.estimatedMonthWh)
+            let estCost = SystemMonitorFormatter.formatCurrency(billing.estimatedMonthCost)
+            let billingItem = NSMenuItem(
+                title: "本月用电：\(monthText) (\(monthCost)) · 预计 \(estText) (\(estCost))",
+                action: nil,
+                keyEquivalent: ""
+            )
+            billingItem.isEnabled = false
+            sub.addItem(billingItem)
+            sub.addItem(.separator())
+        }
         addMenuItem("启用推荐五项（内存/储存/网络/功耗/风扇）", action: #selector(applyRecommendedSystemMonitorAction), to: sub)
         addMenuItem("打开 Macs Fan Control…", action: #selector(openFanSettingsMenuAction), to: sub)
         addMenuItem("系统监控设置…", action: #selector(openSystemMonitorPreferencesAction), to: sub)
@@ -11708,6 +11858,58 @@ private enum SelfTest {
         tracker.record(watts: 20.0, at: 3720.0)
         if tracker.todayWh != 0 {
             failures.append("energy tracker did not reset on calendar rollover: \(tracker.todayWh)")
+        }
+        if abs(tracker.monthWh - 0.4) > 0.001 || tracker.recordedDaysInMonth != 1 {
+            failures.append("energy tracker lost previous day in monthly total: monthWh=\(tracker.monthWh), days=\(tracker.recordedDaysInMonth)")
+        }
+        tracker.record(watts: 36.0, at: 3730.0) // avg 28W * 10s / 3600 = 0.07778 Wh
+        if tracker.monthWh <= 0.45 {
+            failures.append("energy tracker did not accumulate second day into monthWh: \(tracker.monthWh)")
+        }
+        let estMonthWh = tracker.estimatedMonthWh(currentWatts: 36.0)
+        if estMonthWh < tracker.monthWh {
+            failures.append("energy tracker estimatedMonthWh below monthWh: \(estMonthWh)")
+        }
+
+        // Legacy migration & monthly reset tests.
+        let legacySuite = "quicktoggle.selftest.energy.legacy.\(UUID().uuidString)"
+        let legacyDefaults = UserDefaults(suiteName: legacySuite)!
+        defer { legacyDefaults.removePersistentDomain(forName: legacySuite) }
+        let legacyDate = Date(timeIntervalSince1970: 1_765_600_000) // mid-month
+        let legacyDayComp = Calendar.current.dateComponents([.year, .month, .day], from: legacyDate)
+        let legacyDayStr = String(format: "%04d-%02d-%02d", legacyDayComp.year ?? 2025, legacyDayComp.month ?? 12, legacyDayComp.day ?? 13)
+        legacyDefaults.set(legacyDayStr, forKey: "quickToggle.systemMonitor.energyDate")
+        legacyDefaults.set(1350.0, forKey: "quickToggle.systemMonitor.energyTodayWh")
+        let migratedTracker = DailyEnergyTracker(defaults: legacyDefaults, persist: true, dateProvider: { legacyDate })
+        if abs(migratedTracker.todayWh - 1350.0) > 0.01 || abs(migratedTracker.monthWh - 1350.0) > 0.01 {
+            failures.append("energy tracker failed to migrate legacy todayWh: today=\(migratedTracker.todayWh), month=\(migratedTracker.monthWh)")
+        }
+        migratedTracker.resetCurrentMonth()
+        if migratedTracker.todayWh != 0 || migratedTracker.monthWh != 0 || migratedTracker.recordedDaysInMonth != 0 {
+            failures.append("energy tracker resetCurrentMonth did not clear totals")
+        }
+
+        // Residential electricity billing tests (3-tier progressive + flat rate).
+        let tieredPlan = SystemMonitorReadings.ElectricityBillingPlan(mode: .residentialTiered, baseRatePerKWh: 0.55)
+        if abs(tieredPlan.cost(forKWh: 100.0) - 55.0) > 0.001 {
+            failures.append("residential tier 1 billing mismatch: \(tieredPlan.cost(forKWh: 100.0))")
+        }
+        // 220 * 0.55 + 80 * 0.60 = 121 + 48 = 169
+        if abs(tieredPlan.cost(forKWh: 300.0) - 169.0) > 0.001 {
+            failures.append("residential tier 2 billing mismatch: \(tieredPlan.cost(forKWh: 300.0))")
+        }
+        // 220 * 0.55 + 180 * 0.60 + 50 * 0.85 = 121 + 108 + 42.5 = 271.5
+        if abs(tieredPlan.cost(forKWh: 450.0) - 271.5) > 0.001 {
+            failures.append("residential tier 3 billing mismatch: \(tieredPlan.cost(forKWh: 450.0))")
+        }
+        let flatPlan = SystemMonitorReadings.ElectricityBillingPlan(mode: .flatRate, baseRatePerKWh: 0.60)
+        if abs(flatPlan.cost(forKWh: 100.0) - 60.0) > 0.001 {
+            failures.append("flat rate billing mismatch: \(flatPlan.cost(forKWh: 100.0))")
+        }
+        monitor.setElectricityBillingMode(.flatRate)
+        monitor.setElectricityBaseRate(0.62)
+        if monitor.electricityBillingPlan.mode != .flatRate || abs(monitor.electricityBillingPlan.baseRatePerKWh - 0.62) > 0.001 {
+            failures.append("system monitor did not update electricity billing plan")
         }
 
         let screen = NSRect(x: 0, y: 0, width: 1440, height: 875)

@@ -195,6 +195,8 @@ protocol SystemMonitorControlling: AnyObject {
     var showsHoverPopover: Bool { get }
     var enabledModules: Set<SystemMonitorModule> { get }
     var comparisonTimeZoneID: String { get }
+    var electricityBillingPlan: SystemMonitorReadings.ElectricityBillingPlan { get }
+    var energyBillingSummary: SystemMonitorReadings.EnergyBillingSummary { get }
     var snapshot: SystemMonitorReadings.Snapshot? { get }
     var history: SystemMonitorReadings.History { get }
     func setEnabled(_ enabled: Bool)
@@ -203,6 +205,9 @@ protocol SystemMonitorControlling: AnyObject {
     func setModule(_ module: SystemMonitorModule, enabled: Bool)
     func setEnabledModules(_ modules: Set<SystemMonitorModule>)
     func setComparisonTimeZoneID(_ identifier: String)
+    func setElectricityBillingMode(_ mode: SystemMonitorReadings.ElectricityBillingMode)
+    func setElectricityBaseRate(_ rate: Double)
+    func resetCurrentMonthEnergy()
     func applyRecommendedPreset()
 }
 
@@ -234,7 +239,11 @@ private func tmMakeIconView(symbolName: String, pointSize: CGFloat = 11.5) -> NS
 }
 
 private final class TokenMonitorLiveDotView: NSView {
-    var active = false { didSet { needsDisplay = true } }
+    var active = false {
+        didSet {
+            if active != oldValue { needsDisplay = true }
+        }
+    }
     private var observer: NSObjectProtocol?
 
     override init(frame frameRect: NSRect) {
@@ -266,10 +275,32 @@ private final class TokenMonitorLiveDotView: NSView {
 }
 
 private final class TokenMonitorMeterBar: NSView {
-    var fraction: Double = 0 { didSet { needsDisplay = true } }
-    var secondaryFraction: Double? = nil { didSet { needsDisplay = true } }
-    var fillColor: NSColor? = nil { didSet { needsDisplay = true } }
-    var secondaryColor: NSColor? = nil { didSet { needsDisplay = true } }
+    var fraction: Double = 0 {
+        didSet {
+            if abs(fraction - oldValue) > 0.002 { needsDisplay = true }
+        }
+    }
+    var secondaryFraction: Double? = nil {
+        didSet {
+            let changed: Bool
+            switch (secondaryFraction, oldValue) {
+            case (nil, nil): changed = false
+            case let (a?, b?): changed = abs(a - b) > 0.002
+            default: changed = true
+            }
+            if changed { needsDisplay = true }
+        }
+    }
+    var fillColor: NSColor? = nil {
+        didSet {
+            if fillColor != oldValue { needsDisplay = true }
+        }
+    }
+    var secondaryColor: NSColor? = nil {
+        didSet {
+            if secondaryColor != oldValue { needsDisplay = true }
+        }
+    }
     private var observer: NSObjectProtocol?
 
     override init(frame frameRect: NSRect) {
@@ -353,9 +384,21 @@ private final class TokenMonitorMeterBar: NSView {
 }
 
 private final class TokenMonitorSparklineView: NSView {
-    var values: [Double] = [] { didSet { needsDisplay = true } }
-    var maxValue: Double = 1.0 { didSet { needsDisplay = true } }
-    var lineColor: NSColor? = nil { didSet { needsDisplay = true } }
+    var values: [Double] = [] {
+        didSet {
+            if values != oldValue { needsDisplay = true }
+        }
+    }
+    var maxValue: Double = 1.0 {
+        didSet {
+            if abs(maxValue - oldValue) > 0.0001 { needsDisplay = true }
+        }
+    }
+    var lineColor: NSColor? = nil {
+        didSet {
+            if lineColor != oldValue { needsDisplay = true }
+        }
+    }
 
     override var intrinsicContentSize: NSSize { NSSize(width: 50, height: 18) }
 
@@ -471,8 +514,30 @@ final class TokenMonitorPillButton: NSButton {
         updateStyling()
     }
 
-    func updateStyling() {
+    private struct StyleKey: Equatable {
+        let title: String
+        let dark: Bool
+        let enabled: Bool
+        let emphasized: Bool
+        let hovered: Bool
+        let reduceTransparency: Bool
+        let highContrast: Bool
+    }
+    private var lastStyleKey: StyleKey?
+
+    func updateStyling(force: Bool = false) {
         let dark = TokenMonitorPalette.isDark(effectiveAppearance)
+        let key = StyleKey(
+            title: title,
+            dark: dark,
+            enabled: isEnabled,
+            emphasized: isEmphasizedPill,
+            hovered: hovered,
+            reduceTransparency: TokenMonitorPalette.reduceTransparency,
+            highContrast: TokenMonitorPalette.highContrast
+        )
+        guard force || key != lastStyleKey else { return }
+        lastStyleKey = key
         let fg = isEmphasizedPill ? TokenMonitorPalette.accent(dark) : TokenMonitorPalette.text(dark)
         let effectiveFg = isEnabled ? fg : fg.withAlphaComponent(0.45)
         contentTintColor = effectiveFg
@@ -559,7 +624,11 @@ private final class TokenMonitorModuleCardView: NSView {
         titleLabel = tmMakeLabel(style == .gridTile ? module.shortTitle : module.title, size: 11, weight: .medium)
         badgeLabel = tmMakeLabel("", size: 10.5, weight: .medium, monospaced: true)
         valueLabel = tmMakeLabel("—", size: style == .gridTile ? 13.5 : 12.5, weight: .semibold, monospaced: true)
-        sublineLabel = tmMakeLabel("", size: 10, weight: .regular)
+        sublineLabel = tmMakeLabel("", size: 10, weight: .regular, monospaced: module == .power)
+        if module == .power && style == .popoverRow {
+            sublineLabel.maximumNumberOfLines = 2
+            sublineLabel.lineBreakMode = .byWordWrapping
+        }
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
         setupLayout()
@@ -641,30 +710,48 @@ private final class TokenMonitorModuleCardView: NSView {
     func update(snapshot: SystemMonitorReadings.Snapshot?, history: SystemMonitorReadings.History) {
         let dark = TokenMonitorPalette.isDark(effectiveAppearance)
         let data = buildDisplayData(snapshot: snapshot, history: history, dark: dark)
-        valueLabel.stringValue = data.primaryText
-        badgeLabel.stringValue = data.badgeText
-        meterBar.isHidden = data.fraction == nil
+        if valueLabel.stringValue != data.primaryText {
+            valueLabel.stringValue = data.primaryText
+        }
+        if badgeLabel.stringValue != data.badgeText {
+            badgeLabel.stringValue = data.badgeText
+        }
+        let hideMeter = data.fraction == nil
+        if meterBar.isHidden != hideMeter {
+            meterBar.isHidden = hideMeter
+        }
         meterBar.fraction = data.fraction ?? 0
         meterBar.secondaryFraction = data.secondaryFraction
         meterBar.fillColor = data.color
         meterBar.secondaryColor = data.secondaryColor
-        sparkline.isHidden = data.sparkline.count < 2 || (module == .network && style == .gridTile)
+
+        let hideSparkline = data.sparkline.count < 2 || (module == .network && style == .gridTile)
+        if sparkline.isHidden != hideSparkline {
+            sparkline.isHidden = hideSparkline
+        }
         sparkline.values = data.sparkline
         sparkline.maxValue = data.sparklineMax
         sparkline.lineColor = data.color
-        iconView.contentTintColor = data.color
-        toolTip = data.tooltip
+
+        if iconView.contentTintColor != data.color {
+            iconView.contentTintColor = data.color
+        }
+        if toolTip != data.tooltip {
+            toolTip = data.tooltip
+        }
 
         if displaysSubline {
             if let sub = data.sublineText, !sub.isEmpty {
-                sublineLabel.stringValue = sub
-                sublineLabel.isHidden = false
-            } else {
+                if sublineLabel.stringValue != sub {
+                    sublineLabel.stringValue = sub
+                }
+                if sublineLabel.isHidden {
+                    sublineLabel.isHidden = false
+                }
+            } else if !sublineLabel.isHidden {
                 sublineLabel.isHidden = true
             }
         }
-        refreshColors()
-        iconView.contentTintColor = data.color
     }
 
     override func updateTrackingAreas() {
@@ -808,36 +895,56 @@ private final class TokenMonitorModuleCardView: NSView {
         case .power:
             guard let power = snapshot?.power else {
                 let text = snapshot?.needsWarmup == true ? "采样中…" : pendingText
-                return ModuleDisplayData(primaryText: text, badgeText: "", sublineText: nil, fraction: 0, secondaryFraction: nil, color: base, secondaryColor: nil, sparkline: [], sparklineMax: 1, tooltip: "实时功耗与用电量")
+                return ModuleDisplayData(primaryText: text, badgeText: "", sublineText: nil, fraction: 0, secondaryFraction: nil, color: base, secondaryColor: nil, sparkline: [], sparklineMax: 1, tooltip: "实时功耗、用电度数与民用电费预估")
             }
             let primaryWatts = power.primaryWatts
             let primaryText = primaryWatts.map { SystemMonitorFormatter.formatWatts($0) } ?? "—"
-            let todayShort = SystemMonitorFormatter.formatEnergyShort(power.todayWh)
-            let todayKWh = SystemMonitorFormatter.formatEnergyKWh(power.todayWh)
+            let billing = power.billingSummary
+            let todayShort = SystemMonitorFormatter.formatEnergyShort(billing.todayWh)
+            let todayKWh = SystemMonitorFormatter.formatEnergyKWh(billing.todayWh)
+            let todayCostText = SystemMonitorFormatter.formatCurrency(billing.todayCost)
+            let monthShort = SystemMonitorFormatter.formatMonthlyKWh(billing.monthWh, compact: true)
+            let monthFull = SystemMonitorFormatter.formatMonthlyKWh(billing.monthWh)
+            let monthCostCompact = SystemMonitorFormatter.formatCurrency(billing.monthCost, compact: true)
+            let monthCostFull = SystemMonitorFormatter.formatCurrency(billing.monthCost)
+            let estKWhCompact = SystemMonitorFormatter.formatMonthlyKWh(billing.estimatedMonthWh, compact: true)
+            let estKWhFull = SystemMonitorFormatter.formatMonthlyKWh(billing.estimatedMonthWh)
+            let estCostCompact = SystemMonitorFormatter.formatCurrency(billing.estimatedMonthCost, compact: true)
+            let estCostFull = SystemMonitorFormatter.formatCurrency(billing.estimatedMonthCost)
             let sessionText = SystemMonitorFormatter.formatEnergyShort(power.sessionWh)
-            let badge = "今日 \(todayShort)"
 
-            var parts: [String] = []
-            if let cpuW = power.cpuWatts { parts.append("CPU \(SystemMonitorFormatter.formatWatts(cpuW).replacingOccurrences(of: " ", with: ""))") }
-            if let gpuW = power.gpuWatts { parts.append("GPU \(SystemMonitorFormatter.formatWatts(gpuW).replacingOccurrences(of: " ", with: ""))") }
-            if parts.isEmpty, let rated = power.adapterRatedWatts { parts.append("适配器 \(rated)W") }
+            let badge: String
+            let subline: String
             if style == .popoverRow {
-                parts.append(todayKWh)
-            } else if parts.isEmpty {
-                parts.append("本次 \(sessionText)")
+                badge = "今日 \(todayShort)·\(todayCostText)"
+                var line1Parts = ["本月 \(monthFull) (\(monthCostFull))"]
+                if let cpuW = power.cpuWatts {
+                    line1Parts.append("CPU \(SystemMonitorFormatter.formatWatts(cpuW).replacingOccurrences(of: " ", with: ""))")
+                }
+                if let gpuW = power.gpuWatts {
+                    line1Parts.append("GPU \(SystemMonitorFormatter.formatWatts(gpuW).replacingOccurrences(of: " ", with: ""))")
+                }
+                let line1 = line1Parts.joined(separator: " · ")
+                let line2 = "预计月用 \(estKWhFull) · 约 \(estCostFull)（\(billing.billingPlan.mode.title)）"
+                subline = "\(line1)\n\(line2)"
+            } else {
+                badge = "月 \(monthShort)·\(monthCostCompact)"
+                subline = "预计 \(estKWhCompact)·\(estCostCompact)"
             }
-            let subline = parts.joined(separator: " · ")
 
             let ceiling = max(Double(power.adapterRatedWatts ?? 0), 65.0)
             let fraction = primaryWatts.map { min(1.0, max(0.02, $0 / ceiling)) } ?? 0
             let color = TokenMonitorPalette.severityColor(fraction: fraction, base: base, dark: dark)
             let peak = max(history.powerWatts.max() ?? 0, ceiling)
+            let tierSuffix = billing.billingPlan.mode == .residentialTiered ? " · 第\(billing.estimatedTier)档" : ""
             let tooltipParts = [
                 "实时功耗 \(primaryText)",
                 power.cpuWatts.map { "CPU \(SystemMonitorFormatter.formatWatts($0))" },
                 power.gpuWatts.map { "GPU \(SystemMonitorFormatter.formatWatts($0))" },
                 power.adapterRatedWatts.map { "适配器 \($0)W" },
-                "今日累计 \(todayShort)（\(todayKWh)）",
+                "今日 \(todayShort)（\(todayKWh)，\(todayCostText)）",
+                "本月累计 \(monthFull)（\(monthCostFull)，已记录 \(billing.recordedDaysInMonth) 天）",
+                "本月预计 \(estKWhFull) · 约 \(estCostFull)（\(billing.billingPlan.shortDescription)\(tierSuffix)）",
                 "本次 \(sessionText)"
             ].compactMap { $0 }
             return ModuleDisplayData(
@@ -1125,24 +1232,29 @@ final class SystemMonitorDashboardView: NSView {
         let ordered = SystemMonitorModule.allCases.filter { monitor.enabledModules.contains($0) }
         liveDot.active = monitor.isEnabled && !ordered.isEmpty
         if ordered.isEmpty {
-            headerSummary.stringValue = "未开启任何监控项，点击右侧或下方选择"
-            gridStack.isHidden = true
-            emptyPromptRow.isHidden = false
+            let emptySummary = "未开启任何监控项，点击右侧或下方选择"
+            if headerSummary.stringValue != emptySummary { headerSummary.stringValue = emptySummary }
+            if !gridStack.isHidden { gridStack.isHidden = true }
+            if emptyPromptRow.isHidden { emptyPromptRow.isHidden = false }
             lastModulesSignature = []
             lastColumnCount = 0
         } else {
-            headerSummary.stringValue = "已启用 \(ordered.count) 项"
-            gridStack.isHidden = false
-            emptyPromptRow.isHidden = true
+            let activeSummary = "已启用 \(ordered.count) 项"
+            if headerSummary.stringValue != activeSummary { headerSummary.stringValue = activeSummary }
+            if gridStack.isHidden { gridStack.isHidden = false }
+            if !emptyPromptRow.isHidden { emptyPromptRow.isHidden = true }
             let cols = desiredColumnCount(for: ordered.count)
-            if ordered != lastModulesSignature || cols != lastColumnCount {
+            let rebuilt = ordered != lastModulesSignature || cols != lastColumnCount
+            if rebuilt {
                 rebuildGrid(orderedModules: ordered, columns: cols)
             }
             for module in ordered {
                 tileViews[module]?.update(snapshot: monitor.snapshot, history: monitor.history)
             }
+            if rebuilt {
+                refreshColors()
+            }
         }
-        refreshColors()
     }
 
     func applyPreviewData(modules: Set<SystemMonitorModule>, snapshot: SystemMonitorReadings.Snapshot, history: SystemMonitorReadings.History) {
@@ -1227,7 +1339,7 @@ final class SystemMonitorDashboardView: NSView {
 
 // MARK: - Preferences Settings Card
 
-final class SystemMonitorPreferencesView: NSView {
+final class SystemMonitorPreferencesView: NSView, NSTextFieldDelegate {
     var onMasterToggle: ((Bool) -> Void)?
     var onMenuModeChanged: ((Bool) -> Void)?
     var onHoverToggle: ((Bool) -> Void)?
@@ -1236,12 +1348,20 @@ final class SystemMonitorPreferencesView: NSView {
     var onApplyAllModules: ((Bool) -> Void)?
     var onOpenFanSettings: (() -> Void)?
     var onComparisonTimeZoneChanged: ((String) -> Void)?
+    var onElectricityModeChanged: ((SystemMonitorReadings.ElectricityBillingMode) -> Void)?
+    var onElectricityBaseRateChanged: ((Double) -> Void)?
+    var onResetMonthlyEnergy: (() -> Void)?
 
     private let masterSwitch = NSSwitch()
     private let menuModeControl = NSSegmentedControl(labels: ["仅图标", "显示数值"], trackingMode: .selectOne, target: nil, action: nil)
     private let hoverSwitch = NSSwitch()
     private let comparisonZonePicker = NSPopUpButton()
     private let comparisonZoneRow = NSStackView()
+    private let electricityModeControl = NSSegmentedControl(labels: ["民用阶梯", "固定单价"], trackingMode: .selectOne, target: nil, action: nil)
+    private let electricityRateField = NSTextField()
+    private let electricityRow = NSStackView()
+    private let electricitySummaryLabel = tmMakeLabel("", size: 10.5, weight: .regular, monospaced: true)
+    private let electricitySummaryRow = NSStackView()
     private var moduleSwitches: [SystemMonitorModule: NSSwitch] = [:]
     private var moduleIcons: [SystemMonitorModule: NSImageView] = [:]
     private var titleLabels: [NSTextField] = []
@@ -1313,7 +1433,9 @@ final class SystemMonitorPreferencesView: NSView {
         let allOnBtn = TokenMonitorPillButton(title: "全开", symbolName: nil, target: self, action: #selector(allOnClicked))
         let allOffBtn = TokenMonitorPillButton(title: "全关", symbolName: nil, target: self, action: #selector(allOffClicked))
         let fanAppBtn = TokenMonitorPillButton(title: "Macs Fan Control…", symbolName: "fanblades", target: self, action: #selector(fanAppClicked))
-        presetButtons = [recommendBtn, allOnBtn, allOffBtn, fanAppBtn]
+        let resetEnergyBtn = TokenMonitorPillButton(title: "重置本月", symbolName: "arrow.counterclockwise", target: self, action: #selector(resetMonthlyEnergyClicked))
+        resetEnergyBtn.toolTip = "清空本月累计电量与电费统计"
+        presetButtons = [recommendBtn, allOnBtn, allOffBtn, fanAppBtn, resetEnergyBtn]
 
         let actionsRow = NSStackView(views: [recommendBtn, allOnBtn, allOffBtn, NSView(), fanAppBtn])
         actionsRow.orientation = .horizontal
@@ -1350,6 +1472,44 @@ final class SystemMonitorPreferencesView: NSView {
             row.widthAnchor.constraint(equalTo: gridRows.widthAnchor).isActive = true
         }
 
+        let electricityLabel = tmMakeLabel("民用电计费", size: 12)
+        titleLabels.append(electricityLabel)
+        electricityModeControl.controlSize = .small
+        electricityModeControl.target = self
+        electricityModeControl.action = #selector(electricityModeChanged)
+        electricityModeControl.setAccessibilityLabel("民用电计费模式")
+        electricityModeControl.toolTip = "民用阶梯：0-220度基础价，220-400度+0.05元，400度以上+0.30元"
+
+        electricityRateField.controlSize = .small
+        electricityRateField.font = .monospacedDigitSystemFont(ofSize: 11.5, weight: .medium)
+        electricityRateField.alignment = .right
+        electricityRateField.placeholderString = "0.55"
+        electricityRateField.delegate = self
+        electricityRateField.target = self
+        electricityRateField.action = #selector(electricityRateCommitted)
+        electricityRateField.setAccessibilityLabel("电价单价（元/度）")
+        electricityRateField.toolTip = "输入民用一档或固定电价（元/度），按回车生效"
+        electricityRateField.translatesAutoresizingMaskIntoConstraints = false
+        electricityRateField.widthAnchor.constraint(equalToConstant: 56).isActive = true
+
+        let rateUnitLabel = tmMakeLabel("元/度", size: 11)
+        mutedLabels.append(rateUnitLabel)
+        electricityRow.orientation = .horizontal
+        electricityRow.alignment = .centerY
+        electricityRow.spacing = 6
+        [electricityLabel, NSView(), electricityModeControl, electricityRateField, rateUnitLabel].forEach(electricityRow.addArrangedSubview(_:))
+        electricityRow.isHidden = true
+
+        electricitySummaryLabel.maximumNumberOfLines = 2
+        electricitySummaryLabel.lineBreakMode = .byWordWrapping
+        electricitySummaryLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        mutedLabels.append(electricitySummaryLabel)
+        electricitySummaryRow.orientation = .horizontal
+        electricitySummaryRow.alignment = .centerY
+        electricitySummaryRow.spacing = 8
+        [electricitySummaryLabel, NSView(), resetEnergyBtn].forEach(electricitySummaryRow.addArrangedSubview(_:))
+        electricitySummaryRow.isHidden = true
+
         let comparisonLabel = tmMakeLabel("对比时区", size: 12)
         titleLabels.append(comparisonLabel)
         comparisonZonePicker.controlSize = .small
@@ -1362,7 +1522,7 @@ final class SystemMonitorPreferencesView: NSView {
         [comparisonLabel, NSView(), comparisonZonePicker].forEach(comparisonZoneRow.addArrangedSubview(_:))
         comparisonZoneRow.isHidden = true
 
-        let content = NSStackView(views: [headerRow, menuRow, hoverRow, modulesTitle, gridRows, comparisonZoneRow, actionsRow])
+        let content = NSStackView(views: [headerRow, menuRow, hoverRow, modulesTitle, gridRows, electricityRow, electricitySummaryRow, comparisonZoneRow, actionsRow])
         content.orientation = .vertical
         content.alignment = .leading
         content.spacing = 9
@@ -1378,6 +1538,8 @@ final class SystemMonitorPreferencesView: NSView {
             menuRow.widthAnchor.constraint(equalTo: content.widthAnchor),
             hoverRow.widthAnchor.constraint(equalTo: content.widthAnchor),
             gridRows.widthAnchor.constraint(equalTo: content.widthAnchor),
+            electricityRow.widthAnchor.constraint(equalTo: content.widthAnchor),
+            electricitySummaryRow.widthAnchor.constraint(equalTo: content.widthAnchor),
             comparisonZoneRow.widthAnchor.constraint(equalTo: content.widthAnchor),
             actionsRow.widthAnchor.constraint(equalTo: content.widthAnchor)
         ])
@@ -1425,6 +1587,32 @@ final class SystemMonitorPreferencesView: NSView {
         }
     }
 
+    @objc private func electricityModeChanged() {
+        let mode: SystemMonitorReadings.ElectricityBillingMode = electricityModeControl.selectedSegment == 1 ? .flatRate : .residentialTiered
+        onElectricityModeChanged?(mode)
+    }
+
+    @objc private func electricityRateCommitted() {
+        commitElectricityRateField()
+    }
+
+    @objc private func resetMonthlyEnergyClicked() {
+        onResetMonthlyEnergy?()
+    }
+
+    func controlTextDidEndEditing(_ obj: Notification) {
+        guard obj.object as? NSTextField === electricityRateField else { return }
+        commitElectricityRateField()
+    }
+
+    private func commitElectricityRateField() {
+        let trimmed = electricityRateField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let parsed = Double(trimmed), parsed.isFinite, parsed >= 0.05, parsed <= 10.0 else {
+            return
+        }
+        onElectricityBaseRateChanged?(parsed)
+    }
+
     @objc private func moduleSwitchChanged(_ sender: NSSwitch) {
         let all = SystemMonitorModule.allCases
         guard sender.tag >= 0, sender.tag < all.count else { return }
@@ -1448,16 +1636,47 @@ final class SystemMonitorPreferencesView: NSView {
     }
 
     func refresh(monitor: SystemMonitorControlling) {
-        masterSwitch.state = monitor.isEnabled ? .on : .off
-        menuModeControl.selectedSegment = monitor.showsMenuValues ? 1 : 0
-        menuModeControl.isEnabled = monitor.isEnabled
-        hoverSwitch.state = monitor.showsHoverPopover ? .on : .off
-        hoverSwitch.isEnabled = monitor.isEnabled
+        let masterState: NSControl.StateValue = monitor.isEnabled ? .on : .off
+        if masterSwitch.state != masterState { masterSwitch.state = masterState }
+        let menuSeg = monitor.showsMenuValues ? 1 : 0
+        if menuModeControl.selectedSegment != menuSeg { menuModeControl.selectedSegment = menuSeg }
+        if menuModeControl.isEnabled != monitor.isEnabled { menuModeControl.isEnabled = monitor.isEnabled }
+        let hoverState: NSControl.StateValue = monitor.showsHoverPopover ? .on : .off
+        if hoverSwitch.state != hoverState { hoverSwitch.state = hoverState }
+        if hoverSwitch.isEnabled != monitor.isEnabled { hoverSwitch.isEnabled = monitor.isEnabled }
         for (module, toggle) in moduleSwitches {
-            toggle.state = monitor.enabledModules.contains(module) ? .on : .off
+            let state: NSControl.StateValue = monitor.enabledModules.contains(module) ? .on : .off
+            if toggle.state != state { toggle.state = state }
         }
+
+        let showsElectricity = monitor.isEnabled && monitor.enabledModules.contains(.power)
+        if electricityRow.isHidden == showsElectricity { electricityRow.isHidden = !showsElectricity }
+        if electricitySummaryRow.isHidden == showsElectricity { electricitySummaryRow.isHidden = !showsElectricity }
+        if showsElectricity {
+            let plan = monitor.electricityBillingPlan
+            let modeSeg = plan.mode == .flatRate ? 1 : 0
+            if electricityModeControl.selectedSegment != modeSeg {
+                electricityModeControl.selectedSegment = modeSeg
+            }
+            let isEditingRate = electricityRateField.currentEditor() != nil
+            let formattedRate = String(format: "%.2f", plan.baseRatePerKWh)
+            if !isEditingRate && electricityRateField.stringValue != formattedRate {
+                electricityRateField.stringValue = formattedRate
+            }
+            let summary = monitor.energyBillingSummary
+            let todayText = SystemMonitorFormatter.formatEnergyKWh(summary.todayWh)
+            let monthText = SystemMonitorFormatter.formatMonthlyKWh(summary.monthWh)
+            let monthCost = SystemMonitorFormatter.formatCurrency(summary.monthCost)
+            let estText = SystemMonitorFormatter.formatMonthlyKWh(summary.estimatedMonthWh)
+            let estCost = SystemMonitorFormatter.formatCurrency(summary.estimatedMonthCost)
+            let summaryText = "今日 \(todayText) · 本月 \(monthText) (\(monthCost)) · 预计月用 \(estText) (\(estCost))"
+            if electricitySummaryLabel.stringValue != summaryText {
+                electricitySummaryLabel.stringValue = summaryText
+            }
+        }
+
         let showsComparisonZone = monitor.isEnabled && monitor.enabledModules.contains(.timeZones)
-        comparisonZoneRow.isHidden = !showsComparisonZone
+        if comparisonZoneRow.isHidden == showsComparisonZone { comparisonZoneRow.isHidden = !showsComparisonZone }
         if showsComparisonZone {
             if comparisonZonePicker.numberOfItems == 0 {
                 comparisonZonePicker.addItems(withTitles: ["UTC"] + TimeZone.knownTimeZoneIdentifiers.filter { $0 != "UTC" })
@@ -1470,7 +1689,6 @@ final class SystemMonitorPreferencesView: NSView {
                 comparisonZonePicker.selectItem(withTitle: identifier)
             }
         }
-        refreshColors()
     }
 
     override func draw(_ dirtyRect: NSRect) {
@@ -1921,18 +2139,24 @@ final class SystemMonitorHoverPanelController {
     }
 
     func refresh() {
-        if isVisibleState && (!monitor.isEnabled || !monitor.showsHoverPopover) {
+        guard isVisibleState else { return }
+        if !monitor.isEnabled || !monitor.showsHoverPopover {
             dismissImmediately()
             return
         }
-        populate(
+        let structureChanged = populate(
             modules: monitor.enabledModules,
             snapshot: monitor.snapshot,
             history: monitor.history,
             shortcutLabel: shortcutDisplayProvider?() ?? "⌘3"
         )
-        if isVisibleState, let anchor = anchorScreenRect() {
+        if structureChanged, let anchor = anchorScreenRect() {
             resizeAndPosition(anchorRect: anchor)
+        } else if let anchor = anchorScreenRect() {
+            let targetSize = fittingPanelSize()
+            if abs(targetSize.height - panel.frame.height) > 1.0 {
+                resizeAndPosition(anchorRect: anchor)
+            }
         }
     }
 
@@ -1944,7 +2168,7 @@ final class SystemMonitorHoverPanelController {
         shortcutLabel: String
     ) -> Data? {
         panel.appearance = NSAppearance(named: appearance)
-        populate(modules: enabledModules, snapshot: snapshot, history: history, shortcutLabel: shortcutLabel)
+        _ = populate(modules: enabledModules, snapshot: snapshot, history: history, shortcutLabel: shortcutLabel, forcePalette: true)
         let targetSize = fittingPanelSize()
         panel.setContentSize(targetSize)
         container.layoutSubtreeIfNeeded()
@@ -1957,23 +2181,30 @@ final class SystemMonitorHoverPanelController {
         return pngData
     }
 
+    @discardableResult
     private func populate(
         modules: Set<SystemMonitorModule>,
         snapshot: SystemMonitorReadings.Snapshot?,
         history: SystemMonitorReadings.History,
-        shortcutLabel: String
-    ) {
-        shortcutBadge.title = shortcutLabel
+        shortcutLabel: String,
+        forcePalette: Bool = false
+    ) -> Bool {
+        if shortcutBadge.title != shortcutLabel {
+            shortcutBadge.title = shortcutLabel
+            shortcutBadge.updateStyling()
+        }
         let ordered = SystemMonitorModule.allCases.filter { modules.contains($0) }
         liveDot.active = !ordered.isEmpty
+        var structureChanged = false
         if ordered.isEmpty {
-            bodyStack.isHidden = true
-            emptyPromptBox.isHidden = false
+            if !bodyStack.isHidden { bodyStack.isHidden = true; structureChanged = true }
+            if emptyPromptBox.isHidden { emptyPromptBox.isHidden = false; structureChanged = true }
             lastModules = []
         } else {
-            bodyStack.isHidden = false
-            emptyPromptBox.isHidden = true
+            if bodyStack.isHidden { bodyStack.isHidden = false; structureChanged = true }
+            if !emptyPromptBox.isHidden { emptyPromptBox.isHidden = true; structureChanged = true }
             if ordered != lastModules {
+                structureChanged = true
                 lastModules = ordered
                 for view in bodyStack.arrangedSubviews {
                     bodyStack.removeArrangedSubview(view)
@@ -1991,7 +2222,10 @@ final class SystemMonitorHoverPanelController {
                 rowViews[module]?.update(snapshot: snapshot, history: history)
             }
         }
-        applyPaletteColors()
+        if forcePalette || structureChanged {
+            applyPaletteColors()
+        }
+        return structureChanged
     }
 
     private func applyPaletteColors() {
@@ -2029,11 +2263,12 @@ final class SystemMonitorHoverPanelController {
     private func present(anchorRect: NSRect) {
         isVisibleState = true
         NotificationCenter.default.post(name: .systemMonitorPopoverVisibilityChanged, object: true)
-        populate(
+        _ = populate(
             modules: monitor.enabledModules,
             snapshot: monitor.snapshot,
             history: monitor.history,
-            shortcutLabel: shortcutDisplayProvider?() ?? "⌘3"
+            shortcutLabel: shortcutDisplayProvider?() ?? "⌘3",
+            forcePalette: true
         )
         resizeAndPosition(anchorRect: anchorRect)
         panel.alphaValue = TokenMonitorPalette.reduceMotion ? 1.0 : 0.0
