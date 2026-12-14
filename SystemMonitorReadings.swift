@@ -55,8 +55,8 @@ enum SystemMonitorModule: String, CaseIterable, Hashable, Codable, Sendable {
         case .memory: return "已用、压缩与物理内存"
         case .storage: return "启动盘可用与总容量"
         case .network: return "实时下行 / 上行速率"
-        case .power: return "实时整机 / 芯片功耗（W）与今日累计用电量（Wh / 度）"
-        case .fansAndSensors: return "风扇 RPM 与温度（含 Macs Fan Control）"
+        case .power: return "实时功耗（W）、今日 / 本月用电度数与民用电费预估"
+        case .fansAndSensors: return "风扇 RPM、温度与内置 AppleSMC 调速"
         case .battery: return "电量、供电状态与剩余时间"
         case .bluetooth: return "已连接配对蓝牙设备"
         case .timeZones: return "本地时间与自定义对比时区"
@@ -121,6 +121,98 @@ enum SystemMonitorReadings {
         case socPackage
     }
 
+    enum ElectricityBillingMode: String, CaseIterable, Codable, Sendable {
+        case residentialTiered
+        case flatRate
+
+        var title: String {
+            switch self {
+            case .residentialTiered: return "民用阶梯"
+            case .flatRate: return "固定单价"
+            }
+        }
+    }
+
+    struct ElectricityBillingPlan: Equatable, Sendable {
+        static let defaultBaseRate: Double = 0.55
+        static let tier1LimitKWh: Double = 220.0
+        static let tier2LimitKWh: Double = 400.0
+        static let tier2Surcharge: Double = 0.05
+        static let tier3Surcharge: Double = 0.30
+
+        let mode: ElectricityBillingMode
+        let baseRatePerKWh: Double
+
+        init(mode: ElectricityBillingMode = .residentialTiered, baseRatePerKWh: Double = Self.defaultBaseRate) {
+            self.mode = mode
+            let sanitized = baseRatePerKWh.isFinite ? min(10.0, max(0.05, baseRatePerKWh)) : Self.defaultBaseRate
+            self.baseRatePerKWh = (sanitized * 1000.0).rounded() / 1000.0
+        }
+
+        func cost(forKWh kwh: Double) -> Double {
+            let usage = max(0, kwh)
+            switch mode {
+            case .flatRate:
+                return usage * baseRatePerKWh
+            case .residentialTiered:
+                let t1 = min(usage, Self.tier1LimitKWh)
+                let t2 = min(max(usage - Self.tier1LimitKWh, 0), Self.tier2LimitKWh - Self.tier1LimitKWh)
+                let t3 = max(usage - Self.tier2LimitKWh, 0)
+                return t1 * baseRatePerKWh
+                    + t2 * (baseRatePerKWh + Self.tier2Surcharge)
+                    + t3 * (baseRatePerKWh + Self.tier3Surcharge)
+            }
+        }
+
+        func cost(forWh wh: Double) -> Double {
+            cost(forKWh: max(0, wh) / 1000.0)
+        }
+
+        func marginalCost(todayKWh: Double, monthTotalKWh: Double) -> Double {
+            let today = max(0, todayKWh)
+            guard today > 0 else { return 0 }
+            switch mode {
+            case .flatRate:
+                return today * baseRatePerKWh
+            case .residentialTiered:
+                let total = max(today, monthTotalKWh)
+                return max(0, cost(forKWh: total) - cost(forKWh: total - today))
+            }
+        }
+
+        func tierIndex(forKWh kwh: Double) -> Int {
+            guard mode == .residentialTiered else { return 1 }
+            if kwh > Self.tier2LimitKWh { return 3 }
+            if kwh > Self.tier1LimitKWh { return 2 }
+            return 1
+        }
+
+        var shortDescription: String {
+            let rate = "¥" + SystemMonitorFormatter.formatUnitPrice(baseRatePerKWh)
+            switch mode {
+            case .residentialTiered: return "民用阶梯(\(rate)起)"
+            case .flatRate: return "民用固定(\(rate)/度)"
+            }
+        }
+    }
+
+    struct EnergyBillingSummary: Equatable, Sendable {
+        let todayWh: Double
+        let monthWh: Double
+        let estimatedMonthWh: Double
+        let recordedDaysInMonth: Int
+        let billingPlan: ElectricityBillingPlan
+
+        var todayKWh: Double { max(0, todayWh) / 1000.0 }
+        var monthKWh: Double { max(0, monthWh) / 1000.0 }
+        var estimatedMonthKWh: Double { max(0, estimatedMonthWh) / 1000.0 }
+        var todayCost: Double { billingPlan.marginalCost(todayKWh: todayKWh, monthTotalKWh: monthKWh) }
+        var monthCost: Double { billingPlan.cost(forKWh: monthKWh) }
+        var estimatedMonthCost: Double { billingPlan.cost(forKWh: estimatedMonthKWh) }
+        var currentTier: Int { billingPlan.tierIndex(forKWh: monthKWh) }
+        var estimatedTier: Int { billingPlan.tierIndex(forKWh: estimatedMonthKWh) }
+    }
+
     struct PowerUsage: Equatable, Sendable {
         let systemWatts: Double?
         let cpuWatts: Double?
@@ -131,7 +223,44 @@ enum SystemMonitorReadings {
         let batteryPowerWatts: Double?
         let todayWh: Double
         let sessionWh: Double
+        let monthWh: Double
+        let estimatedMonthWh: Double
+        let recordedDaysInMonth: Int
+        let billingPlan: ElectricityBillingPlan
         let sourceKind: PowerSourceKind
+
+        init(
+            systemWatts: Double?,
+            cpuWatts: Double?,
+            gpuWatts: Double?,
+            aneWatts: Double?,
+            adapterInputWatts: Double?,
+            adapterRatedWatts: Int?,
+            batteryPowerWatts: Double?,
+            todayWh: Double,
+            sessionWh: Double,
+            monthWh: Double? = nil,
+            estimatedMonthWh: Double? = nil,
+            recordedDaysInMonth: Int = 1,
+            billingPlan: ElectricityBillingPlan = ElectricityBillingPlan(),
+            sourceKind: PowerSourceKind
+        ) {
+            self.systemWatts = systemWatts
+            self.cpuWatts = cpuWatts
+            self.gpuWatts = gpuWatts
+            self.aneWatts = aneWatts
+            self.adapterInputWatts = adapterInputWatts
+            self.adapterRatedWatts = adapterRatedWatts
+            self.batteryPowerWatts = batteryPowerWatts
+            self.todayWh = todayWh
+            self.sessionWh = sessionWh
+            let resolvedMonthWh = max(todayWh, monthWh ?? todayWh)
+            self.monthWh = resolvedMonthWh
+            self.estimatedMonthWh = max(resolvedMonthWh, estimatedMonthWh ?? resolvedMonthWh)
+            self.recordedDaysInMonth = max(resolvedMonthWh > 0 ? 1 : 0, recordedDaysInMonth)
+            self.billingPlan = billingPlan
+            self.sourceKind = sourceKind
+        }
 
         var primaryWatts: Double? {
             if let systemWatts { return systemWatts }
@@ -139,6 +268,16 @@ enum SystemMonitorReadings {
             if let batteryPowerWatts, batteryPowerWatts < 0 { return abs(batteryPowerWatts) }
             let packageParts = [cpuWatts, gpuWatts, aneWatts].compactMap { $0 }
             return packageParts.isEmpty ? nil : packageParts.reduce(0, +)
+        }
+
+        var billingSummary: EnergyBillingSummary {
+            EnergyBillingSummary(
+                todayWh: todayWh,
+                monthWh: monthWh,
+                estimatedMonthWh: estimatedMonthWh,
+                recordedDaysInMonth: recordedDaysInMonth,
+                billingPlan: billingPlan
+            )
         }
     }
 
@@ -311,84 +450,380 @@ enum SystemMonitorReadings {
 final class DailyEnergyTracker {
     private static let dateKey = "quickToggle.systemMonitor.energyDate"
     private static let todayWhKey = "quickToggle.systemMonitor.energyTodayWh"
+    private static let dailyHistoryKey = "quickToggle.systemMonitor.energyDailyHistoryWh"
+    private static let dailyTrackedSecondsKey = "quickToggle.systemMonitor.energyDailyTrackedSeconds"
+    private static let monthStartTimestampsKey = "quickToggle.systemMonitor.energyMonthStartTimestamps"
+    private static let maxHistoryDays = 400
+    /// Gaps longer than this (e.g., sleep, disabled monitoring, or suspended process) reset the
+    /// integration baseline instead of crediting phantom energy for unobserved intervals.
+    static let maxContinuousGapSeconds: Double = 60.0
 
+    private let lock = NSLock()
     private let writableDefaults: UserDefaults?
     private let dateProvider: () -> Date
     private var currentDayKey: String
-    private var lastSample: (watts: Double, timestamp: CFAbsoluteTime)?
+    private var currentMonthPrefix: String
+    private var dailyHistoryWh: [String: Double]
+    private var dailyTrackedSeconds: [String: Double]
+    private var monthStartTimestamps: [String: Double]
+    private var lastSample: (watts: Double, wallDate: Date, monotonic: CFAbsoluteTime)?
     private var lastPersistedTime: CFAbsoluteTime = 0
     private var lastPersistedWh: Double = 0
 
-    private(set) var todayWh: Double
-    private(set) var sessionWh: Double = 0
+    private var _todayWh: Double = 0
+    private var _sessionWh: Double = 0
+    private var _monthWh: Double = 0
+    private var _recordedDaysInMonth: Int = 0
+
+    var todayWh: Double {
+        lock.lock()
+        defer { lock.unlock() }
+        return _todayWh
+    }
+
+    var sessionWh: Double {
+        lock.lock()
+        defer { lock.unlock() }
+        return _sessionWh
+    }
+
+    var monthWh: Double {
+        lock.lock()
+        defer { lock.unlock() }
+        return _monthWh
+    }
+
+    var recordedDaysInMonth: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return _recordedDaysInMonth
+    }
 
     init(defaults: UserDefaults?, persist: Bool, dateProvider: @escaping () -> Date = Date.init) {
         self.writableDefaults = persist ? defaults : nil
         self.dateProvider = dateProvider
-        let dayKey = Self.dayString(for: dateProvider())
+        let now = dateProvider()
+        let dayKey = Self.dayString(for: now)
+        let monthPrefix = String(dayKey.prefix(8))
         self.currentDayKey = dayKey
+        self.currentMonthPrefix = monthPrefix
 
-        if let storedDate = defaults?.string(forKey: Self.dateKey), storedDate == dayKey {
-            let storedWh = defaults?.double(forKey: Self.todayWhKey) ?? 0
-            self.todayWh = storedWh.isFinite && storedWh >= 0 ? storedWh : 0
-        } else {
-            self.todayWh = 0
-            if persist {
-                defaults?.set(dayKey, forKey: Self.dateKey)
-                defaults?.set(0.0, forKey: Self.todayWhKey)
+        var loadedHistory: [String: Double] = [:]
+        if let rawHistory = defaults?.dictionary(forKey: Self.dailyHistoryKey) {
+            for (key, value) in rawHistory {
+                guard Self.isValidDayKey(key), let wh = (value as? NSNumber)?.doubleValue, wh.isFinite, wh >= 0 else { continue }
+                loadedHistory[key] = wh
             }
         }
-        self.lastPersistedWh = self.todayWh
-    }
 
-    func record(watts: Double, at timestamp: CFAbsoluteTime) {
-        rolloverIfNeeded(at: timestamp)
-        let clampedWatts = max(0, min(600, watts))
-        if let prev = lastSample {
-            let rawDelta = timestamp - prev.timestamp
-            if rawDelta > 0 {
-                let dt = min(30.0, rawDelta)
-                let avgWatts = (prev.watts + clampedWatts) * 0.5
-                let deltaWh = avgWatts * (dt / 3600.0)
-                if deltaWh.isFinite && deltaWh >= 0 {
-                    todayWh += deltaWh
-                    sessionWh += deltaWh
+        var loadedSeconds: [String: Double] = [:]
+        if let rawSeconds = defaults?.dictionary(forKey: Self.dailyTrackedSecondsKey) {
+            for (key, value) in rawSeconds {
+                guard Self.isValidDayKey(key), let sec = (value as? NSNumber)?.doubleValue, sec.isFinite, sec >= 0 else { continue }
+                loadedSeconds[key] = min(86400.0, sec)
+            }
+        }
+
+        var loadedMonthStarts: [String: Double] = [:]
+        if let rawStarts = defaults?.dictionary(forKey: Self.monthStartTimestampsKey) {
+            for (key, value) in rawStarts {
+                guard key.count == 8, let ts = (value as? NSNumber)?.doubleValue, ts.isFinite, ts > 0 else { continue }
+                loadedMonthStarts[key] = ts
+            }
+        }
+
+        // Preserve and migrate legacy single-day keys so existing today/previous-day energy is never lost.
+        let storedDate = defaults?.string(forKey: Self.dateKey)
+        let storedWhRaw = defaults?.double(forKey: Self.todayWhKey) ?? 0
+        let storedWh = (storedWhRaw.isFinite && storedWhRaw >= 0) ? storedWhRaw : 0
+        if let storedDate, Self.isValidDayKey(storedDate), storedWh > 0 {
+            loadedHistory[storedDate] = max(loadedHistory[storedDate] ?? 0, storedWh)
+        }
+
+        let resolvedTodayWh = loadedHistory[dayKey] ?? 0
+        if resolvedTodayWh > 0 && (loadedSeconds[dayKey] ?? 0) <= 0 {
+            let elapsedToday = max(60.0, now.timeIntervalSince(Calendar.current.startOfDay(for: now)))
+            loadedSeconds[dayKey] = min(86400.0, elapsedToday)
+        }
+
+        // Backfill monthStartTimestamps for migrated histories that predate v4.1.0 build 45.
+        if loadedMonthStarts[monthPrefix] == nil {
+            let monthDayKeys = loadedHistory.keys.filter { $0.hasPrefix(monthPrefix) && (loadedHistory[$0] ?? 0) > 0 }.sorted()
+            if let earliestKey = monthDayKeys.first {
+                if earliestKey == dayKey, let sec = loadedSeconds[dayKey], sec > 0 {
+                    let startOfDay = Calendar.current.startOfDay(for: now).timeIntervalSince1970
+                    loadedMonthStarts[monthPrefix] = max(startOfDay, now.timeIntervalSince1970 - sec)
+                } else if let parsedDay = Self.date(forDayKey: earliestKey) {
+                    loadedMonthStarts[monthPrefix] = parsedDay.timeIntervalSince1970
                 }
             }
         }
-        lastSample = (clampedWatts, timestamp)
-        persistIfDue(at: timestamp)
-    }
 
-    func resetSession() {
-        lastSample = nil
-        sessionWh = 0
-        flushPersistence(at: CFAbsoluteTimeGetCurrent())
-    }
-
-    private func rolloverIfNeeded(at timestamp: CFAbsoluteTime) {
-        let day = Self.dayString(for: dateProvider())
-        guard day != currentDayKey else { return }
-        currentDayKey = day
-        todayWh = 0
-        lastPersistedWh = 0
-        lastSample = nil
-        flushPersistence(at: timestamp)
-    }
-
-    private func persistIfDue(at timestamp: CFAbsoluteTime) {
-        guard writableDefaults != nil else { return }
-        if (timestamp - lastPersistedTime >= 20.0) || (todayWh - lastPersistedWh >= 0.05) {
-            flushPersistence(at: timestamp)
+        self.dailyHistoryWh = loadedHistory
+        self.dailyTrackedSeconds = loadedSeconds
+        self.monthStartTimestamps = loadedMonthStarts
+        self._todayWh = resolvedTodayWh
+        self.lastPersistedWh = resolvedTodayWh
+        pruneHistoryLocked()
+        recomputeMonthTotalsLocked()
+        if persist {
+            flushPersistenceLocked(at: CFAbsoluteTimeGetCurrent())
         }
     }
 
-    private func flushPersistence(at timestamp: CFAbsoluteTime) {
+    func clearBaseline() {
+        lock.lock()
+        defer { lock.unlock() }
+        lastSample = nil
+        flushPersistenceLocked(at: CFAbsoluteTimeGetCurrent())
+    }
+
+    func record(watts: Double, at timestamp: CFAbsoluteTime) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard watts.isFinite, timestamp.isFinite else { return }
+        let nowDate = dateProvider()
+        let clampedWatts = max(0, min(600, watts))
+        let targetDayKey = Self.dayString(for: nowDate)
+        let targetMonthPrefix = String(targetDayKey.prefix(8))
+
+        if let prev = lastSample {
+            let monoDelta = timestamp - prev.monotonic
+            let wallDelta = nowDate.timeIntervalSince(prev.wallDate)
+            let isContinuous = monoDelta > 0
+                && monoDelta <= Self.maxContinuousGapSeconds
+                && wallDelta >= -15.0
+                && wallDelta <= (Self.maxContinuousGapSeconds + 15.0)
+
+            if isContinuous {
+                let avgWatts = (prev.watts + clampedWatts) * 0.5
+                if targetDayKey == currentDayKey {
+                    creditLocked(watts: avgWatts, seconds: monoDelta, dayKey: currentDayKey, sampleStart: prev.wallDate)
+                } else if nowDate > prev.wallDate {
+                    // Split valid short interval cleanly across midnight (and month boundary if applicable).
+                    let midnight = Calendar.current.startOfDay(for: nowDate)
+                    let secAfter = min(monoDelta, max(0.0, nowDate.timeIntervalSince(midnight)))
+                    let secBefore = max(0.0, monoDelta - secAfter)
+                    if secBefore > 0 {
+                        creditLocked(watts: avgWatts, seconds: secBefore, dayKey: currentDayKey, sampleStart: prev.wallDate)
+                    }
+                    rolloverToDayLocked(targetDayKey, at: timestamp, clearLastSample: false)
+                    if secAfter > 0 {
+                        creditLocked(watts: avgWatts, seconds: secAfter, dayKey: targetDayKey, sampleStart: midnight)
+                    }
+                } else {
+                    rolloverToDayLocked(targetDayKey, at: timestamp, clearLastSample: false)
+                }
+            } else if targetDayKey != currentDayKey {
+                rolloverToDayLocked(targetDayKey, at: timestamp, clearLastSample: true)
+            }
+        } else if targetDayKey != currentDayKey {
+            rolloverToDayLocked(targetDayKey, at: timestamp, clearLastSample: true)
+        }
+
+        if monthStartTimestamps[targetMonthPrefix] == nil {
+            monthStartTimestamps[targetMonthPrefix] = nowDate.timeIntervalSince1970
+        }
+        lastSample = (clampedWatts, nowDate, timestamp)
+        persistIfDueLocked(at: timestamp)
+    }
+
+    func resetSession() {
+        lock.lock()
+        defer { lock.unlock() }
+        lastSample = nil
+        _sessionWh = 0
+        flushPersistenceLocked(at: CFAbsoluteTimeGetCurrent())
+    }
+
+    func resetCurrentMonth() {
+        lock.lock()
+        defer { lock.unlock() }
+        rolloverIfNeededLocked(at: CFAbsoluteTimeGetCurrent())
+        for key in Array(dailyHistoryWh.keys) where key.hasPrefix(currentMonthPrefix) {
+            dailyHistoryWh.removeValue(forKey: key)
+        }
+        for key in Array(dailyTrackedSeconds.keys) where key.hasPrefix(currentMonthPrefix) {
+            dailyTrackedSeconds.removeValue(forKey: key)
+        }
+        monthStartTimestamps.removeValue(forKey: currentMonthPrefix)
+        _todayWh = 0
+        _sessionWh = 0
+        lastSample = nil
+        recomputeMonthTotalsLocked()
+        flushPersistenceLocked(at: CFAbsoluteTimeGetCurrent())
+    }
+
+    func flush() {
+        lock.lock()
+        defer { lock.unlock() }
+        flushPersistenceLocked(at: CFAbsoluteTimeGetCurrent())
+    }
+
+    func estimatedMonthWh(currentWatts: Double? = nil) -> Double {
+        lock.lock()
+        defer { lock.unlock() }
+        rolloverIfNeededLocked(at: CFAbsoluteTimeGetCurrent())
+        return estimatedMonthWhLocked(currentWatts: currentWatts)
+    }
+
+    func billingSummary(billingPlan: SystemMonitorReadings.ElectricityBillingPlan, currentWatts: Double? = nil) -> SystemMonitorReadings.EnergyBillingSummary {
+        lock.lock()
+        defer { lock.unlock() }
+        rolloverIfNeededLocked(at: CFAbsoluteTimeGetCurrent())
+        return SystemMonitorReadings.EnergyBillingSummary(
+            todayWh: _todayWh,
+            monthWh: _monthWh,
+            estimatedMonthWh: estimatedMonthWhLocked(currentWatts: currentWatts),
+            recordedDaysInMonth: _recordedDaysInMonth,
+            billingPlan: billingPlan
+        )
+    }
+
+    private func creditLocked(watts: Double, seconds: Double, dayKey: String, sampleStart: Date) {
+        let deltaWh = watts * (seconds / 3600.0)
+        guard deltaWh.isFinite, deltaWh >= 0, seconds.isFinite, seconds > 0 else { return }
+        let monthPrefix = String(dayKey.prefix(8))
+        if monthStartTimestamps[monthPrefix] == nil {
+            monthStartTimestamps[monthPrefix] = sampleStart.timeIntervalSince1970
+        }
+        let updatedDayWh = (dailyHistoryWh[dayKey] ?? 0) + deltaWh
+        dailyHistoryWh[dayKey] = updatedDayWh
+        let updatedSec = min(86400.0, (dailyTrackedSeconds[dayKey] ?? 0) + seconds)
+        dailyTrackedSeconds[dayKey] = updatedSec
+        if dayKey == currentDayKey {
+            _todayWh = updatedDayWh
+        }
+        _sessionWh += deltaWh
+        recomputeMonthTotalsLocked()
+    }
+
+    /// Continuous duration-weighted monthly projection with no 6-hour or midnight cliff:
+    /// divides current-month recorded Wh by the continuous observed span since the month's first sample
+    /// (at least the actual tracked duration, capped by elapsed time in the current calendar month).
+    private func estimatedMonthWhLocked(currentWatts: Double?) -> Double {
+        let now = dateProvider()
+        let calendar = Calendar.current
+        let daysInMonth = Double(calendar.range(of: .day, in: .month, for: now)?.count ?? 30)
+        let monthStartOfMonth = calendar.date(from: calendar.dateComponents([.year, .month], from: now))
+            ?? calendar.startOfDay(for: now)
+        let elapsedInMonth = max(60.0, now.timeIntervalSince(monthStartOfMonth))
+        let elapsedToday = max(60.0, now.timeIntervalSince(calendar.startOfDay(for: now)))
+
+        var totalTrackedSeconds = 0.0
+        for (key, wh) in dailyHistoryWh where key.hasPrefix(currentMonthPrefix) && wh > 0 {
+            if let sec = dailyTrackedSeconds[key], sec > 0 {
+                totalTrackedSeconds += sec
+            } else if key == currentDayKey {
+                totalTrackedSeconds += min(86400.0, elapsedToday)
+            } else {
+                totalTrackedSeconds += 86400.0
+            }
+        }
+
+        let observedSpanSeconds: Double
+        if let startEpoch = monthStartTimestamps[currentMonthPrefix], startEpoch.isFinite {
+            let wallSpan = max(0.0, now.timeIntervalSince1970 - startEpoch)
+            observedSpanSeconds = min(elapsedInMonth, max(totalTrackedSeconds, wallSpan))
+        } else {
+            observedSpanSeconds = min(elapsedInMonth, totalTrackedSeconds)
+        }
+
+        if _monthWh > 0 && observedSpanSeconds >= 60.0 {
+            let avgWatts = _monthWh / (observedSpanSeconds / 3600.0)
+            return max(_monthWh, avgWatts * 24.0 * daysInMonth)
+        }
+        if let watts = currentWatts, watts.isFinite, watts > 0 {
+            return max(_monthWh, watts * 24.0 * daysInMonth)
+        }
+        return _monthWh
+    }
+
+    private func rolloverIfNeededLocked(at timestamp: CFAbsoluteTime) {
+        let day = Self.dayString(for: dateProvider())
+        guard day != currentDayKey else { return }
+        rolloverToDayLocked(day, at: timestamp, clearLastSample: true)
+    }
+
+    private func rolloverToDayLocked(_ day: String, at timestamp: CFAbsoluteTime, clearLastSample: Bool) {
+        guard day != currentDayKey else { return }
+        if _todayWh > 0 {
+            dailyHistoryWh[currentDayKey] = max(dailyHistoryWh[currentDayKey] ?? 0, _todayWh)
+        }
+        currentDayKey = day
+        currentMonthPrefix = String(day.prefix(8))
+        _todayWh = dailyHistoryWh[day] ?? 0
+        lastPersistedWh = _todayWh
+        if clearLastSample {
+            lastSample = nil
+        }
+        pruneHistoryLocked()
+        recomputeMonthTotalsLocked()
+        flushPersistenceLocked(at: timestamp)
+    }
+
+    private func recomputeMonthTotalsLocked() {
+        var total = 0.0
+        var days = 0
+        for (key, wh) in dailyHistoryWh where key.hasPrefix(currentMonthPrefix) && wh > 0 {
+            total += wh
+            days += 1
+        }
+        _monthWh = max(_todayWh, total)
+        _recordedDaysInMonth = max(_todayWh > 0 ? 1 : 0, days)
+    }
+
+    private func pruneHistoryLocked() {
+        guard dailyHistoryWh.count > Self.maxHistoryDays else { return }
+        let sortedKeys = dailyHistoryWh.keys.sorted()
+        let dropCount = sortedKeys.count - Self.maxHistoryDays
+        for key in sortedKeys.prefix(dropCount) {
+            dailyHistoryWh.removeValue(forKey: key)
+            dailyTrackedSeconds.removeValue(forKey: key)
+        }
+        let validMonths = Set(dailyHistoryWh.keys.map { String($0.prefix(8)) }).union([currentMonthPrefix])
+        for monthKey in Array(monthStartTimestamps.keys) where !validMonths.contains(monthKey) {
+            monthStartTimestamps.removeValue(forKey: monthKey)
+        }
+    }
+
+    private func persistIfDueLocked(at timestamp: CFAbsoluteTime) {
+        guard writableDefaults != nil else { return }
+        if (timestamp - lastPersistedTime >= 20.0) || (_todayWh - lastPersistedWh >= 0.05) {
+            flushPersistenceLocked(at: timestamp)
+        }
+    }
+
+    private func flushPersistenceLocked(at timestamp: CFAbsoluteTime) {
         guard let writableDefaults else { return }
+        if _todayWh > 0 {
+            dailyHistoryWh[currentDayKey] = _todayWh
+        }
         writableDefaults.set(currentDayKey, forKey: Self.dateKey)
-        writableDefaults.set(todayWh, forKey: Self.todayWhKey)
+        writableDefaults.set(_todayWh, forKey: Self.todayWhKey)
+        writableDefaults.set(dailyHistoryWh, forKey: Self.dailyHistoryKey)
+        writableDefaults.set(dailyTrackedSeconds, forKey: Self.dailyTrackedSecondsKey)
+        writableDefaults.set(monthStartTimestamps, forKey: Self.monthStartTimestampsKey)
         lastPersistedTime = timestamp
-        lastPersistedWh = todayWh
+        lastPersistedWh = _todayWh
+    }
+
+    private static func isValidDayKey(_ key: String) -> Bool {
+        guard key.count == 10 else { return false }
+        let bytes = Array(key.utf8)
+        return bytes[4] == 45 && bytes[7] == 45
+    }
+
+    private static func date(forDayKey key: String) -> Date? {
+        guard isValidDayKey(key) else { return nil }
+        let parts = key.split(separator: "-")
+        guard parts.count == 3,
+              let y = Int(parts[0]), let m = Int(parts[1]), let d = Int(parts[2]) else { return nil }
+        var comps = DateComponents()
+        comps.year = y
+        comps.month = m
+        comps.day = d
+        return Calendar.current.date(from: comps)
     }
 
     private static func dayString(for date: Date) -> String {
@@ -404,6 +839,7 @@ final class SystemMonitorSampler {
     private var previousCPUTicks: (user: UInt32, system: UInt32, idle: UInt32, nice: UInt32)?
     private var previousNetCounters: (rx: UInt64, tx: UInt64, timestamp: CFAbsoluteTime, iface: String?)?
     private let ioReportReader = IOReportPowerReader()
+    private let smcSession = AppleSMCSession()
     private let energyTracker: DailyEnergyTracker
     private(set) var history = SystemMonitorReadings.History()
 
@@ -411,15 +847,29 @@ final class SystemMonitorSampler {
         self.energyTracker = energyTracker
     }
 
-    func reset() {
+    func reset(preserveEnergySession: Bool = false) {
         previousCPUTicks = nil
         previousNetCounters = nil
         ioReportReader.reset()
-        energyTracker.resetSession()
+        if !preserveEnergySession {
+            energyTracker.resetSession()
+        }
         history = SystemMonitorReadings.History()
     }
 
-    func sample(modules: Set<SystemMonitorModule>, comparisonTimeZoneID: String = "UTC") -> (snapshot: SystemMonitorReadings.Snapshot, history: SystemMonitorReadings.History) {
+    func invalidateForSleepOrWake() {
+        previousCPUTicks = nil
+        previousNetCounters = nil
+        ioReportReader.reset()
+        energyTracker.clearBaseline()
+        smcSession.invalidateForWake()
+    }
+
+    func sample(
+        modules: Set<SystemMonitorModule>,
+        comparisonTimeZoneID: String = "UTC",
+        billingPlan: SystemMonitorReadings.ElectricityBillingPlan = SystemMonitorReadings.ElectricityBillingPlan()
+    ) -> (snapshot: SystemMonitorReadings.Snapshot, history: SystemMonitorReadings.History) {
         var needsWarmup = false
 
         var cpu: SystemMonitorReadings.CPUUsage?
@@ -466,7 +916,7 @@ final class SystemMonitorSampler {
 
         var power: SystemMonitorReadings.PowerUsage?
         if modules.contains(.power) {
-            let result = readPower(smartBattery: smartBatteryPower)
+            let result = readPower(smartBattery: smartBatteryPower, billingPlan: billingPlan)
             power = result.usage
             if result.needsWarmup { needsWarmup = true }
             if let primaryWatts = power?.primaryWatts {
@@ -474,10 +924,11 @@ final class SystemMonitorSampler {
             }
         } else {
             ioReportReader.reset()
+            energyTracker.clearBaseline()
         }
 
         let fansAndSensors: SystemMonitorReadings.FansAndSensors? = modules.contains(.fansAndSensors)
-            ? AppleSMCReader.sampleFansAndSensors()
+            ? smcSession.sampleFansAndSensors()
             : nil
 
         let battery: SystemMonitorReadings.BatteryState? = modules.contains(.battery)
@@ -508,10 +959,32 @@ final class SystemMonitorSampler {
         return (snapshot, history)
     }
 
-    private func readPower(smartBattery: SmartBatteryReader.PowerMetrics?) -> (usage: SystemMonitorReadings.PowerUsage?, needsWarmup: Bool) {
-        let smcPower = AppleSMCReader.readPower()
+    /// Ultra-lightweight background power probe used when UI is hidden so monthly electricity billing stays continuous.
+    func sampleBackgroundPower() {
+        let monotonicNow = ProcessInfo.processInfo.systemUptime
+        if let systemWatts = smcSession.readPrimaryPowerWatts() {
+            energyTracker.record(watts: systemWatts, at: monotonicNow)
+            return
+        }
+        if let bat = SmartBatteryReader.readPower()?.batteryWatts, bat < -0.05 {
+            energyTracker.record(watts: abs(bat), at: monotonicNow)
+            return
+        }
         let ioReport = ioReportReader.sample()
-        let now = CFAbsoluteTimeGetCurrent()
+        let parts = [ioReport.cpuWatts, ioReport.gpuWatts, ioReport.aneWatts, ioReport.dramWatts].compactMap { $0 }
+        let total = parts.reduce(0, +)
+        if total > 0.01 {
+            energyTracker.record(watts: total, at: monotonicNow)
+        }
+    }
+
+    private func readPower(
+        smartBattery: SmartBatteryReader.PowerMetrics?,
+        billingPlan: SystemMonitorReadings.ElectricityBillingPlan
+    ) -> (usage: SystemMonitorReadings.PowerUsage?, needsWarmup: Bool) {
+        let smcPower = smcSession.readPower()
+        let ioReport = ioReportReader.sample()
+        let monotonicNow = ProcessInfo.processInfo.systemUptime
 
         let batteryWatts = smartBattery?.batteryWatts ?? smcPower.batteryRail
         let adapterInputWatts = smcPower.dcInput
@@ -546,7 +1019,7 @@ final class SystemMonitorSampler {
         }
 
         if let chosenWatts {
-            energyTracker.record(watts: chosenWatts, at: now)
+            energyTracker.record(watts: chosenWatts, at: monotonicNow)
         }
 
         let hasAnyReading = chosenWatts != nil || cpuWatts != nil || gpuWatts != nil || batteryWatts != nil || adapterInputWatts != nil
@@ -554,6 +1027,7 @@ final class SystemMonitorSampler {
             return (nil, ioReport.needsWarmup)
         }
 
+        let billingSummary = energyTracker.billingSummary(billingPlan: billingPlan, currentWatts: chosenWatts)
         let usage = SystemMonitorReadings.PowerUsage(
             systemWatts: smcPower.systemTotal ?? chosenWatts,
             cpuWatts: cpuWatts,
@@ -562,8 +1036,12 @@ final class SystemMonitorSampler {
             adapterInputWatts: adapterInputWatts,
             adapterRatedWatts: smartBattery?.adapterRatedWatts,
             batteryPowerWatts: batteryWatts,
-            todayWh: energyTracker.todayWh,
+            todayWh: billingSummary.todayWh,
             sessionWh: energyTracker.sessionWh,
+            monthWh: billingSummary.monthWh,
+            estimatedMonthWh: billingSummary.estimatedMonthWh,
+            recordedDaysInMonth: billingSummary.recordedDaysInMonth,
+            billingPlan: billingPlan,
             sourceKind: sourceKind
         )
         return (usage, ioReport.needsWarmup)
@@ -1003,10 +1481,15 @@ private final class IOReportPowerReader {
     }
 }
 
-private enum AppleSMCReader {
-    private enum ReadCommand: UInt8 {
+final class AppleSMCSession {
+    enum ReadCommand: UInt8 {
         case value = 5
         case keyInfo = 9
+    }
+
+    private enum KeyMeta {
+        case valid(dataType: UInt32, dataSize: UInt32)
+        case missing
     }
 
     struct SMCPowerSnapshot {
@@ -1023,7 +1506,7 @@ private enum AppleSMCReader {
     // The AppleSMC user client takes an 80-byte packet. Only the read operations
     // and fields needed for fan RPM, temperature sensors, and power rails are implemented here.
     // Protocol reference: https://github.com/exelban/stats/blob/d57b39db7720ddf5cb1a9f25638d008e742faffb/SMC/smc.swift
-    private struct Packet {
+    struct Packet {
         static let size = 80
         private static let key = 0
         private static let dataSize = 28
@@ -1042,28 +1525,46 @@ private enum AppleSMCReader {
             bytes[Self.command] = command.rawValue
         }
 
+        static func makeMockResponse(dataType: UInt32 = 0, dataSize: UInt32 = 0, payload: [UInt8] = [], result: UInt8 = 0) -> Packet {
+            var p = Packet()
+            p.set(dataSize, at: Self.dataSize)
+            p.set(dataType, at: Self.dataType)
+            p.bytes[Self.result] = result
+            for (idx, b) in payload.prefix(32).enumerated() {
+                p.bytes[Self.value + idx] = b
+            }
+            return p
+        }
+
+        var keyID: UInt32 { readUInt32(at: Self.key) }
+        var commandCode: UInt8 { bytes[Self.command] }
+
         var succeeded: Bool { bytes[Self.result] == 0 }
+        var smcResult: UInt8 { bytes[Self.result] }
         var dataSize: UInt32 { readUInt32(at: Self.dataSize) }
         var dataType: UInt32 { readUInt32(at: Self.dataType) }
 
         func number(type: UInt32, size: UInt32) -> Double? {
             let start = Self.value
+            let decoded: Double
             switch (type, size) {
             case (0x75693820, 1): // ui8
-                return Double(bytes[start])
+                decoded = Double(bytes[start])
             case (0x75693136, 2): // ui16
-                return Double(twoByteValue(at: start))
+                decoded = Double(twoByteValue(at: start))
             case (0x66706532, 2): // fpe2, 14.2 unsigned fixed point
-                return Double(twoByteValue(at: start)) / 4.0
+                decoded = Double(twoByteValue(at: start)) / 4.0
             case (0x66703838, 2): // fp88, 8.8 unsigned fixed point
-                return Double(twoByteValue(at: start)) / 256.0
+                decoded = Double(twoByteValue(at: start)) / 256.0
             case (0x73703738, 2): // sp78, signed 8.8 fixed point
-                return Double(Int16(bitPattern: twoByteValue(at: start))) / 256.0
+                decoded = Double(Int16(bitPattern: twoByteValue(at: start))) / 256.0
             case (0x666c7420, 4): // flt, little-endian IEEE float
-                return Double(Float(bitPattern: readUInt32(at: start)))
+                decoded = Double(Float(bitPattern: readUInt32(at: start)))
             default:
                 return nil
             }
+            guard decoded.isFinite, abs(decoded) <= 1_000_000 else { return nil }
+            return decoded
         }
 
         private func twoByteValue(at offset: Int) -> UInt16 {
@@ -1081,28 +1582,152 @@ private enum AppleSMCReader {
         }
     }
 
-    static func sampleFansAndSensors() -> SystemMonitorReadings.FansAndSensors {
-        let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSMC"))
-        guard service != 0 else { return SystemMonitorReadings.FansAndSensors(fans: .unavailable, cpuTemperatureCelsius: nil) }
-        defer { IOObjectRelease(service) }
+    enum CallOutcome {
+        case success(Packet)
+        case keyNotFound
+        case smcError(UInt8)
+        case transportFailure
+    }
 
-        var connection: io_connect_t = 0
-        guard IOServiceOpen(service, mach_task_self_, 0, &connection) == KERN_SUCCESS else {
+    private let lock = NSLock()
+    private let openHandler: () -> io_connect_t?
+    private let closeHandler: (io_connect_t) -> Void
+    private let callHandler: (io_connect_t, Packet) -> CallOutcome
+    private let monotonicNowProvider: () -> TimeInterval
+
+    private var connection: io_connect_t = 0
+    private var openFailureStreak = 0
+    private var nextOpenRetryMonotonic: TimeInterval = 0
+    private var keyMetaCache: [UInt32: KeyMeta] = [:]
+    private var cachedFanCount: Int?
+    private var cachedFanLimits: [Int: (minRPM: Int?, maxRPM: Int?)] = [:]
+
+    init(
+        openHandler: @escaping () -> io_connect_t? = AppleSMCSession.defaultOpen,
+        closeHandler: @escaping (io_connect_t) -> Void = { IOServiceClose($0) },
+        callHandler: @escaping (io_connect_t, Packet) -> CallOutcome = AppleSMCSession.defaultCall,
+        monotonicNowProvider: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+    ) {
+        self.openHandler = openHandler
+        self.closeHandler = closeHandler
+        self.callHandler = callHandler
+        self.monotonicNowProvider = monotonicNowProvider
+    }
+
+    deinit {
+        if connection != 0 {
+            closeHandler(connection)
+            connection = 0
+        }
+    }
+
+    func invalidateForWake() {
+        lock.lock()
+        defer { lock.unlock() }
+        resetConnectionLocked(applyBackoff: false)
+        openFailureStreak = 0
+        nextOpenRetryMonotonic = 0
+    }
+
+    private static func defaultOpen() -> io_connect_t? {
+        let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSMC"))
+        guard service != 0 else { return nil }
+        defer { IOObjectRelease(service) }
+        var conn: io_connect_t = 0
+        guard IOServiceOpen(service, mach_task_self_, 0, &conn) == KERN_SUCCESS else {
+            return nil
+        }
+        return conn
+    }
+
+    private static func defaultCall(connection: io_connect_t, input: Packet) -> CallOutcome {
+        var output = Packet()
+        var outputSize = Packet.size
+        let result = input.bytes.withUnsafeBytes { inputBytes in
+            output.bytes.withUnsafeMutableBytes { outputBytes in
+                IOConnectCallStructMethod(connection, Self.callSelector, inputBytes.baseAddress, inputBytes.count,
+                                          outputBytes.baseAddress, &outputSize)
+            }
+        }
+        guard result == KERN_SUCCESS, outputSize == Packet.size else {
+            return .transportFailure
+        }
+        if output.succeeded {
+            return .success(output)
+        }
+        if output.smcResult == 0x84 { // kSMCKeyNotFound
+            return .keyNotFound
+        }
+        return .smcError(output.smcResult)
+    }
+
+    private func resetConnectionLocked(applyBackoff: Bool) {
+        if connection != 0 {
+            closeHandler(connection)
+            connection = 0
+        }
+        keyMetaCache.removeAll()
+        cachedFanCount = nil
+        cachedFanLimits.removeAll()
+        if applyBackoff {
+            openFailureStreak = min(openFailureStreak + 1, 5)
+            let delay = min(30.0, pow(2.0, Double(openFailureStreak)))
+            nextOpenRetryMonotonic = monotonicNowProvider() + delay
+        }
+    }
+
+    private func ensureConnectionLocked() -> io_connect_t? {
+        if connection != 0 { return connection }
+        let now = monotonicNowProvider()
+        guard now >= nextOpenRetryMonotonic else { return nil }
+        guard let conn = openHandler(), conn != 0 else {
+            openFailureStreak = min(openFailureStreak + 1, 5)
+            let delay = min(30.0, pow(2.0, Double(openFailureStreak)))
+            nextOpenRetryMonotonic = now + delay
+            return nil
+        }
+        connection = conn
+        openFailureStreak = 0
+        nextOpenRetryMonotonic = 0
+        return conn
+    }
+
+    func sampleFansAndSensors() -> SystemMonitorReadings.FansAndSensors {
+        lock.lock()
+        defer { lock.unlock() }
+        guard ensureConnectionLocked() != nil else {
             return SystemMonitorReadings.FansAndSensors(fans: .unavailable, cpuTemperatureCelsius: nil)
         }
-        defer { IOServiceClose(connection) }
+
+        let fanCount: Int?
+        if let cachedFanCount {
+            fanCount = cachedFanCount
+        } else if let number = readLocked("FNum"), let count = Int(exactly: number), (0...10).contains(count) {
+            cachedFanCount = count
+            fanCount = count
+        } else {
+            fanCount = nil
+        }
 
         let fans: SystemMonitorReadings.Fans
-        if let number = read("FNum", connection: connection), let count = Int(exactly: number),
-           (0...10).contains(count) {
+        if let count = fanCount {
             if count == 0 {
                 fans = .fanless
             } else {
                 let readings: [SystemMonitorReadings.FanReading] = (0..<count).map { index in
-                    let actual = read("F\(index)Ac", connection: connection).flatMap { $0 >= 0 ? Int(exactly: $0.rounded()) : nil }
-                    let minRPM = read("F\(index)Mn", connection: connection).flatMap { $0 >= 0 ? Int(exactly: $0.rounded()) : nil }
-                    let maxRPM = read("F\(index)Mx", connection: connection).flatMap { $0 > 0 ? Int(exactly: $0.rounded()) : nil }
-                    return SystemMonitorReadings.FanReading(actualRPM: actual, minRPM: minRPM, maxRPM: maxRPM)
+                    let actual = readLocked("F\(index)Ac").flatMap { ($0 >= 0 && $0 <= 20_000) ? Int(exactly: $0.rounded()) : nil }
+                    let limits: (minRPM: Int?, maxRPM: Int?)
+                    if let cached = cachedFanLimits[index], cached.minRPM != nil, cached.maxRPM != nil {
+                        limits = cached
+                    } else {
+                        let minRPM = readLocked("F\(index)Mn").flatMap { ($0 > 0 && $0 <= 20_000) ? Int(exactly: $0.rounded()) : nil }
+                        let maxRPM = readLocked("F\(index)Mx").flatMap { ($0 > 0 && $0 <= 20_000) ? Int(exactly: $0.rounded()) : nil }
+                        limits = (minRPM, maxRPM)
+                        if minRPM != nil && maxRPM != nil {
+                            cachedFanLimits[index] = limits
+                        }
+                    }
+                    return SystemMonitorReadings.FanReading(actualRPM: actual, minRPM: limits.minRPM, maxRPM: limits.maxRPM)
                 }
                 fans = readings.contains(where: { $0.actualRPM != nil }) ? .speeds(readings) : .unavailable
             }
@@ -1111,8 +1736,8 @@ private enum AppleSMCReader {
         }
 
         var tempSamples: [Double] = []
-        for key in temperatureKeys {
-            if let temp = read(key, connection: connection), (15.0...115.0).contains(temp) {
+        for key in Self.temperatureKeys {
+            if let temp = readLocked(key), (15.0...115.0).contains(temp) {
                 tempSamples.append(temp)
             }
         }
@@ -1120,22 +1745,29 @@ private enum AppleSMCReader {
         return SystemMonitorReadings.FansAndSensors(fans: fans, cpuTemperatureCelsius: averageTemp)
     }
 
-    static func readPower() -> SMCPowerSnapshot {
-        let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSMC"))
-        guard service != 0 else {
-            return SMCPowerSnapshot(systemTotal: nil, dcInput: nil, batteryRail: nil, cpu: nil, gpu: nil)
+    func readPrimaryPowerWatts() -> Double? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard ensureConnectionLocked() != nil else { return nil }
+        if let sys = readLocked("PSTR"), sys.isFinite, (0.05...600.0).contains(sys) {
+            return sys
         }
-        defer { IOObjectRelease(service) }
+        if let dc = readLocked("PDTR"), dc.isFinite, (0.05...600.0).contains(dc) {
+            return dc
+        }
+        return nil
+    }
 
-        var connection: io_connect_t = 0
-        guard IOServiceOpen(service, mach_task_self_, 0, &connection) == KERN_SUCCESS else {
+    func readPower() -> SMCPowerSnapshot {
+        lock.lock()
+        defer { lock.unlock() }
+        guard ensureConnectionLocked() != nil else {
             return SMCPowerSnapshot(systemTotal: nil, dcInput: nil, batteryRail: nil, cpu: nil, gpu: nil)
         }
-        defer { IOServiceClose(connection) }
 
         func readPositiveWatts(_ keys: [String]) -> Double? {
             for key in keys {
-                if let val = read(key, connection: connection), val.isFinite, (0.05...600.0).contains(val) {
+                if let val = readLocked(key), val.isFinite, (0.05...600.0).contains(val) {
                     return val
                 }
             }
@@ -1144,7 +1776,7 @@ private enum AppleSMCReader {
 
         func readSignedWatts(_ keys: [String]) -> Double? {
             for key in keys {
-                if let val = read(key, connection: connection), val.isFinite, abs(val) > 0.05, abs(val) <= 600.0 {
+                if let val = readLocked(key), val.isFinite, abs(val) > 0.05, abs(val) <= 600.0 {
                     return val
                 }
             }
@@ -1160,25 +1792,41 @@ private enum AppleSMCReader {
         )
     }
 
-    private static func read(_ key: String, connection: io_connect_t) -> Double? {
+    private func readLocked(_ key: String) -> Double? {
+        guard connection != 0 else { return nil }
         let id = key.utf8.reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
-        guard let info = call(Packet(key: id, command: .keyInfo), connection: connection),
-              (1...4).contains(info.dataSize),
-              let value = call(Packet(key: id, command: .value, size: info.dataSize), connection: connection) else { return nil }
-        return value.number(type: info.dataType, size: info.dataSize)
-    }
-
-    private static func call(_ input: Packet, connection: io_connect_t) -> Packet? {
-        var output = Packet()
-        var outputSize = Packet.size
-        let result = input.bytes.withUnsafeBytes { inputBytes in
-            output.bytes.withUnsafeMutableBytes { outputBytes in
-                IOConnectCallStructMethod(connection, callSelector, inputBytes.baseAddress, inputBytes.count,
-                                          outputBytes.baseAddress, &outputSize)
+        let meta: KeyMeta
+        if let cached = keyMetaCache[id] {
+            meta = cached
+        } else {
+            switch callHandler(connection, Packet(key: id, command: .keyInfo)) {
+            case .success(let info) where (1...4).contains(info.dataSize):
+                meta = .valid(dataType: info.dataType, dataSize: info.dataSize)
+                keyMetaCache[id] = meta
+            case .keyNotFound:
+                // Only cache .missing for genuine SMC kSMCKeyNotFound (0x84), never for transient transport errors.
+                keyMetaCache[id] = .missing
+                return nil
+            case .transportFailure:
+                resetConnectionLocked(applyBackoff: true)
+                return nil
+            case .smcError, .success:
+                return nil
             }
         }
-        guard result == KERN_SUCCESS, outputSize == Packet.size, output.succeeded else { return nil }
-        return output
+        guard case let .valid(dataType, dataSize) = meta, connection != 0 else { return nil }
+        switch callHandler(connection, Packet(key: id, command: .value, size: dataSize)) {
+        case .success(let value):
+            return value.number(type: dataType, size: dataSize)
+        case .transportFailure:
+            resetConnectionLocked(applyBackoff: true)
+            return nil
+        case .keyNotFound:
+            keyMetaCache[id] = .missing
+            return nil
+        case .smcError:
+            return nil
+        }
     }
 }
 
@@ -1200,17 +1848,25 @@ private enum BluetoothDeviceReader {
 }
 
 private enum TimeZoneClockReader {
+    private static let lock = NSLock()
+    private static let formatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "HH:mm"
+        return f
+    }()
+
     static func sample(comparisonTimeZoneID: String) -> SystemMonitorReadings.TimeZoneClocks {
         let now = Date()
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.dateFormat = "HH:mm"
-        formatter.timeZone = .current
-        let localTime = formatter.string(from: now)
-
         let zone = TimeZone(identifier: comparisonTimeZoneID) ?? TimeZone(secondsFromGMT: 0)!
+        let localTime: String
+        let comparisonTime: String
+        lock.lock()
+        formatter.timeZone = .current
+        localTime = formatter.string(from: now)
         formatter.timeZone = zone
-        let comparisonTime = formatter.string(from: now)
+        comparisonTime = formatter.string(from: now)
+        lock.unlock()
         let comparisonName = zone.identifier == "UTC"
             ? "UTC"
             : (zone.identifier.split(separator: "/").last.map { String($0).replacingOccurrences(of: "_", with: " ") } ?? zone.identifier)
@@ -1284,6 +1940,26 @@ enum SystemMonitorFormatter {
             return String(format: "%.3f 度", kwh)
         }
         return String(format: "%.2f 度", kwh)
+    }
+
+    static func formatMonthlyKWh(_ wh: Double, compact: Bool = false) -> String {
+        let kwh = max(0, wh) / 1000.0
+        if kwh >= 100 {
+            return String(format: compact ? "%.0f度" : "%.0f 度", kwh)
+        }
+        if kwh >= 10 {
+            return String(format: compact ? "%.1f度" : "%.1f 度", kwh)
+        }
+        return String(format: compact ? "%.2f度" : "%.2f 度", kwh)
+    }
+
+    static func formatCurrency(_ yuan: Double, compact: Bool = false) -> String {
+        let clamped = max(0, yuan)
+        if compact {
+            if clamped >= 100 { return String(format: "¥%.0f", clamped) }
+            if clamped >= 10 { return String(format: "¥%.1f", clamped) }
+        }
+        return String(format: "¥%.2f", clamped)
     }
 
     static func formatRPM(_ readings: [SystemMonitorReadings.FanReading]) -> String {
@@ -1370,11 +2046,28 @@ enum SystemMonitorFormatter {
         return parts.isEmpty ? "—" : parts.joined(separator: " · ")
     }
 
-    static func formatInteger(_ value: Int) -> String {
+    private static let integerFormatterLock = NSLock()
+    private static let integerFormatter: NumberFormatter = {
         let formatter = NumberFormatter()
         formatter.numberStyle = .decimal
         formatter.groupingSeparator = ","
-        return formatter.string(from: NSNumber(value: value)) ?? String(value)
+        return formatter
+    }()
+
+    static func formatUnitPrice(_ rate: Double) -> String {
+        guard rate.isFinite, rate >= 0 else { return "0.55" }
+        let rounded = (rate * 1000.0).rounded() / 1000.0
+        let scaled100 = rounded * 100.0
+        if abs(scaled100 - scaled100.rounded()) < 1e-6 {
+            return String(format: "%.2f", rounded)
+        }
+        return String(format: "%.3f", rounded)
+    }
+
+    static func formatInteger(_ value: Int) -> String {
+        integerFormatterLock.lock()
+        defer { integerFormatterLock.unlock() }
+        return integerFormatter.string(from: NSNumber(value: value)) ?? String(value)
     }
 
     private static func formatDuration(_ minutes: Int) -> String {

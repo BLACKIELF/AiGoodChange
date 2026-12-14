@@ -3644,9 +3644,15 @@ final class SystemMonitor: SystemMonitorControlling {
     private static let hoverPopoverKey = "quickToggle.systemMonitor.hoverPopover"
     private static let modulesKey = "quickToggle.systemMonitor.modules"
     private static let comparisonTimeZoneKey = "quickToggle.systemMonitor.comparisonTimeZone"
+    private static let dashboardStyleKey = "quickToggle.systemMonitor.dashboardStyle"
+    private static let statusBarIconKey = "quickToggle.statusBarIcon"
+    private static let electricityBillingModeKey = "quickToggle.systemMonitor.electricityBillingMode"
+    private static let electricityBaseRateKey = "quickToggle.systemMonitor.electricityBaseRate"
 
     private let writableDefaults: UserDefaults?
+    private let tracksEnergyInBackground: Bool
     private let sampleQueue = DispatchQueue(label: "com.quicktoggle.systemMonitor", qos: .utility)
+    private let energyTracker: DailyEnergyTracker
     private let sampler: SystemMonitorSampler
 
     private(set) var isEnabled: Bool
@@ -3654,6 +3660,9 @@ final class SystemMonitor: SystemMonitorControlling {
     private(set) var showsHoverPopover: Bool
     private(set) var enabledModules: Set<SystemMonitorModule>
     private(set) var comparisonTimeZoneID: String
+    private(set) var dashboardStyle: SystemMonitorDashboardStyle
+    private(set) var statusBarIconStyle: StatusBarIconStyle
+    private(set) var electricityBillingPlan: SystemMonitorReadings.ElectricityBillingPlan
     private(set) var snapshot: SystemMonitorReadings.Snapshot?
     private(set) var history = SystemMonitorReadings.History()
     var onChange: (() -> Void)?
@@ -3662,13 +3671,20 @@ final class SystemMonitor: SystemMonitorControlling {
     private var popoverVisible = false
     private var timer: Timer?
     private var warmupTimer: Timer?
-    private var isReading = false
+    private var backgroundPowerTimer: Timer?
+    private var inFlightGeneration: Int?
+    private var pendingReadAfterInFlight = false
+    private var isBackgroundReading = false
     private var generation = 0
+
+    var isBackgroundPowerTrackingActive: Bool { backgroundPowerTimer != nil }
 
     init(defaults: UserDefaults?, persist: Bool) {
         writableDefaults = persist ? defaults : nil
-        let energyTracker = DailyEnergyTracker(defaults: defaults, persist: persist)
-        sampler = SystemMonitorSampler(energyTracker: energyTracker)
+        tracksEnergyInBackground = persist
+        let tracker = DailyEnergyTracker(defaults: defaults, persist: persist)
+        energyTracker = tracker
+        sampler = SystemMonitorSampler(energyTracker: tracker)
         isEnabled = defaults?.object(forKey: Self.enabledKey) as? Bool ?? true
         showsMenuValues = defaults?.bool(forKey: Self.menuValuesKey) ?? false
         if let storedHover = defaults?.object(forKey: Self.hoverPopoverKey) as? Bool {
@@ -3683,6 +3699,20 @@ final class SystemMonitor: SystemMonitorControlling {
         }
         let storedTimeZoneID = defaults?.string(forKey: Self.comparisonTimeZoneKey) ?? "UTC"
         comparisonTimeZoneID = TimeZone(identifier: storedTimeZoneID) == nil ? "UTC" : storedTimeZoneID
+        let storedStyleRaw = defaults?.string(forKey: Self.dashboardStyleKey)
+        dashboardStyle = storedStyleRaw.flatMap(SystemMonitorDashboardStyle.init(rawValue:)) ?? .bento
+        let storedIconRaw = defaults?.string(forKey: Self.statusBarIconKey)
+        statusBarIconStyle = storedIconRaw.flatMap(StatusBarIconStyle.init(rawValue:)) ?? .pulseRing
+        let storedModeRaw = defaults?.string(forKey: Self.electricityBillingModeKey)
+        let mode = storedModeRaw.flatMap(SystemMonitorReadings.ElectricityBillingMode.init(rawValue:)) ?? .residentialTiered
+        let storedRate = (defaults?.object(forKey: Self.electricityBaseRateKey) as? NSNumber)?.doubleValue
+            ?? SystemMonitorReadings.ElectricityBillingPlan.defaultBaseRate
+        electricityBillingPlan = SystemMonitorReadings.ElectricityBillingPlan(mode: mode, baseRatePerKWh: storedRate)
+        updateSampling()
+    }
+
+    var energyBillingSummary: SystemMonitorReadings.EnergyBillingSummary {
+        energyTracker.billingSummary(billingPlan: electricityBillingPlan, currentWatts: snapshot?.power?.primaryWatts)
     }
 
     func setEnabled(_ enabled: Bool) {
@@ -3714,6 +3744,90 @@ final class SystemMonitor: SystemMonitorControlling {
         writableDefaults?.set(comparisonTimeZoneID, forKey: Self.comparisonTimeZoneKey)
         updateSampling(forceImmediateRead: true)
         onChange?()
+    }
+
+    func setDashboardStyle(_ style: SystemMonitorDashboardStyle) {
+        guard dashboardStyle != style else { return }
+        dashboardStyle = style
+        writableDefaults?.set(style.rawValue, forKey: Self.dashboardStyleKey)
+        onChange?()
+    }
+
+    func setStatusBarIconStyle(_ style: StatusBarIconStyle) {
+        guard statusBarIconStyle != style else { return }
+        statusBarIconStyle = style
+        writableDefaults?.set(style.rawValue, forKey: Self.statusBarIconKey)
+        onChange?()
+    }
+
+    func setElectricityBillingMode(_ mode: SystemMonitorReadings.ElectricityBillingMode) {
+        let next = SystemMonitorReadings.ElectricityBillingPlan(mode: mode, baseRatePerKWh: electricityBillingPlan.baseRatePerKWh)
+        guard next != electricityBillingPlan else { return }
+        electricityBillingPlan = next
+        writableDefaults?.set(next.mode.rawValue, forKey: Self.electricityBillingModeKey)
+        refreshPowerSnapshotPlan()
+        onChange?()
+    }
+
+    func setElectricityBaseRate(_ rate: Double) {
+        let next = SystemMonitorReadings.ElectricityBillingPlan(mode: electricityBillingPlan.mode, baseRatePerKWh: rate)
+        guard next != electricityBillingPlan else { return }
+        electricityBillingPlan = next
+        writableDefaults?.set(next.baseRatePerKWh, forKey: Self.electricityBaseRateKey)
+        refreshPowerSnapshotPlan()
+        onChange?()
+    }
+
+    func resetCurrentMonthEnergy() {
+        generation &+= 1
+        energyTracker.resetCurrentMonth()
+        refreshPowerSnapshotPlan()
+        if inFlightGeneration != nil {
+            pendingReadAfterInFlight = true
+        } else {
+            updateSampling(forceImmediateRead: true)
+        }
+        onChange?()
+    }
+
+    func handleSystemSleepOrWake() {
+        sampleQueue.async { [sampler] in
+            sampler.invalidateForSleepOrWake()
+        }
+    }
+
+    private func refreshPowerSnapshotPlan() {
+        guard let current = snapshot, let power = current.power else { return }
+        let summary = energyTracker.billingSummary(billingPlan: electricityBillingPlan, currentWatts: power.primaryWatts)
+        let updatedPower = SystemMonitorReadings.PowerUsage(
+            systemWatts: power.systemWatts,
+            cpuWatts: power.cpuWatts,
+            gpuWatts: power.gpuWatts,
+            aneWatts: power.aneWatts,
+            adapterInputWatts: power.adapterInputWatts,
+            adapterRatedWatts: power.adapterRatedWatts,
+            batteryPowerWatts: power.batteryPowerWatts,
+            todayWh: summary.todayWh,
+            sessionWh: energyTracker.sessionWh,
+            monthWh: summary.monthWh,
+            estimatedMonthWh: summary.estimatedMonthWh,
+            recordedDaysInMonth: summary.recordedDaysInMonth,
+            billingPlan: electricityBillingPlan,
+            sourceKind: power.sourceKind
+        )
+        snapshot = SystemMonitorReadings.Snapshot(
+            cpu: current.cpu,
+            gpu: current.gpu,
+            memory: current.memory,
+            storage: current.storage,
+            network: current.network,
+            power: updatedPower,
+            fansAndSensors: current.fansAndSensors,
+            battery: current.battery,
+            bluetooth: current.bluetooth,
+            timeZones: current.timeZones,
+            needsWarmup: current.needsWarmup
+        )
     }
 
     func setModule(_ module: SystemMonitorModule, enabled: Bool) {
@@ -3773,7 +3887,9 @@ final class SystemMonitor: SystemMonitorControlling {
     func stopAllSampling() {
         windowVisible = false
         popoverVisible = false
-        invalidateTimers()
+        stopBackgroundPowerTimer()
+        invalidateActiveTimers(preserveEnergySession: false)
+        energyTracker.flush()
     }
 
     private func persistModules() {
@@ -3781,34 +3897,75 @@ final class SystemMonitor: SystemMonitorControlling {
         writableDefaults?.set(raw, forKey: Self.modulesKey)
     }
 
-    private func invalidateTimers() {
+    private func invalidateActiveTimers(preserveEnergySession: Bool) {
         generation &+= 1
         timer?.invalidate()
         timer = nil
         warmupTimer?.invalidate()
         warmupTimer = nil
-        isReading = false
+        inFlightGeneration = nil
+        pendingReadAfterInFlight = false
         snapshot = nil
         history = SystemMonitorReadings.History()
         sampleQueue.async { [sampler] in
-            sampler.reset()
+            sampler.reset(preserveEnergySession: preserveEnergySession)
+        }
+    }
+
+    private func stopBackgroundPowerTimer(clearBaseline: Bool = false) {
+        backgroundPowerTimer?.invalidate()
+        backgroundPowerTimer = nil
+        isBackgroundReading = false
+        if clearBaseline {
+            energyTracker.clearBaseline()
+        }
+    }
+
+    private func startBackgroundPowerTimerIfNeeded() {
+        guard backgroundPowerTimer == nil else { return }
+        let bg = Timer(timeInterval: 15.0, repeats: true) { [weak self] _ in
+            self?.readBackgroundPower()
+        }
+        bg.tolerance = 5.0
+        backgroundPowerTimer = bg
+        RunLoop.main.add(bg, forMode: .common)
+    }
+
+    private func readBackgroundPower() {
+        guard !isBackgroundReading, backgroundPowerTimer != nil, timer == nil else { return }
+        isBackgroundReading = true
+        sampleQueue.async { [weak self, sampler] in
+            sampler.sampleBackgroundPower()
+            DispatchQueue.main.async { [weak self] in
+                self?.isBackgroundReading = false
+            }
         }
     }
 
     private func updateSampling(forceImmediateRead: Bool = false) {
-        let shouldSample = isEnabled && !enabledModules.isEmpty && (windowVisible || popoverVisible || showsMenuValues)
-        guard shouldSample else {
-            invalidateTimers()
+        let shouldSampleActive = isEnabled && !enabledModules.isEmpty && (windowVisible || popoverVisible || showsMenuValues)
+        if shouldSampleActive {
+            stopBackgroundPowerTimer(clearBaseline: false)
+            if timer == nil {
+                let timer = Timer(timeInterval: 2.0, repeats: true) { [weak self] _ in self?.read() }
+                timer.tolerance = 0.4
+                self.timer = timer
+                RunLoop.main.add(timer, forMode: .common)
+                read()
+            } else if forceImmediateRead {
+                read()
+            }
             return
         }
-        if timer == nil {
-            let timer = Timer(timeInterval: 2.0, repeats: true) { [weak self] _ in self?.read() }
-            timer.tolerance = 0.3
-            self.timer = timer
-            RunLoop.main.add(timer, forMode: .common)
-            read()
-        } else if forceImmediateRead {
-            read()
+
+        let shouldTrackPowerInBackground = tracksEnergyInBackground && isEnabled && enabledModules.contains(.power)
+        if timer != nil || snapshot != nil {
+            invalidateActiveTimers(preserveEnergySession: shouldTrackPowerInBackground)
+        }
+        if shouldTrackPowerInBackground {
+            startBackgroundPowerTimerIfNeeded()
+        } else {
+            stopBackgroundPowerTimer(clearBaseline: true)
         }
     }
 
@@ -3824,18 +3981,34 @@ final class SystemMonitor: SystemMonitorControlling {
     }
 
     private func read() {
-        guard !isReading, timer != nil else { return }
+        guard inFlightGeneration == nil, timer != nil else { return }
         let modules = enabledModules
         guard !modules.isEmpty else { return }
-        isReading = true
         let expectedGeneration = generation
+        inFlightGeneration = expectedGeneration
         let timeZoneID = comparisonTimeZoneID
+        let billingPlan = electricityBillingPlan
         sampleQueue.async { [weak self, sampler] in
-            let sampled = sampler.sample(modules: modules, comparisonTimeZoneID: timeZoneID)
+            let sampled = sampler.sample(modules: modules, comparisonTimeZoneID: timeZoneID, billingPlan: billingPlan)
             DispatchQueue.main.async { [weak self] in
-                guard let self, self.generation == expectedGeneration, self.timer != nil else { return }
-                self.isReading = false
-                if modules.contains(.timeZones), timeZoneID != self.comparisonTimeZoneID {
+                guard let self else { return }
+                if self.inFlightGeneration == expectedGeneration {
+                    self.inFlightGeneration = nil
+                }
+                guard self.generation == expectedGeneration, self.timer != nil else {
+                    if self.pendingReadAfterInFlight, self.timer != nil {
+                        self.pendingReadAfterInFlight = false
+                        self.read()
+                    }
+                    return
+                }
+                if self.pendingReadAfterInFlight {
+                    self.pendingReadAfterInFlight = false
+                    self.read()
+                    return
+                }
+                if (modules.contains(.timeZones) && timeZoneID != self.comparisonTimeZoneID)
+                    || (modules.contains(.power) && billingPlan != self.electricityBillingPlan) {
                     self.read()
                     return
                 }
@@ -3860,32 +4033,7 @@ final class SystemMonitor: SystemMonitorControlling {
     deinit {
         timer?.invalidate()
         warmupTimer?.invalidate()
-    }
-}
-
-private func openMacsFanControl(anchorWindow: NSWindow?, reportStatus: @escaping (String, StatusTone) -> Void) {
-    let workspace = NSWorkspace.shared
-    if let url = workspace.urlForApplication(withBundleIdentifier: "com.crystalidea.macsfancontrol") {
-        workspace.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration()) { _, error in
-            guard error != nil else { return }
-            DispatchQueue.main.async { reportStatus("无法打开 Macs Fan Control。", .error) }
-        }
-        return
-    }
-    let alert = NSAlert()
-    alert.messageText = "未安装 Macs Fan Control"
-    alert.informativeText = "轻唤不自带调速驱动也不会自动下载外部软件。如需调节风扇曲线，可前往官网下载 Macs Fan Control。"
-    alert.addButton(withTitle: "打开官方下载页")
-    alert.addButton(withTitle: "取消")
-    let openPage = { (response: NSApplication.ModalResponse) in
-        guard response == .alertFirstButtonReturn,
-              let url = URL(string: "https://crystalidea.com/macs-fan-control/download") else { return }
-        workspace.open(url)
-    }
-    if let anchorWindow {
-        alert.beginSheetModal(for: anchorWindow, completionHandler: openPage)
-    } else {
-        openPage(alert.runModal())
+        backgroundPowerTimer?.invalidate()
     }
 }
 
@@ -5465,6 +5613,7 @@ private enum ApplicationLayout: String { case cards, list }
 private final class SettingsController: NSObject, NSSearchFieldDelegate, NSWindowDelegate {
     let window: QuickToggleWindow
     var onWindowClosed: (() -> Void)?
+    var onOpenFanControl: ((NSWindow?) -> Void)?
     struct Presentation {
         let frame: NSRect
         let query: String
@@ -5636,7 +5785,7 @@ private final class SettingsController: NSObject, NSSearchFieldDelegate, NSWindo
     }
 
     func refresh() {
-        refreshSystemMonitor()
+        refreshSystemMonitor(forceDashboard: true, forcePreferences: true)
         themePicker.selectItem(at: ThemeCatalog.bundled.firstIndex { $0.id == model.themeIdentifier } ?? 0)
         layoutControl.selectedSegment = model.applicationLayout == .cards ? 0 : 1
         var restoredFocusScrollTarget: BindingActionRow?
@@ -6278,6 +6427,23 @@ private final class SettingsController: NSObject, NSSearchFieldDelegate, NSWindo
         monitorPreferencesView.onComparisonTimeZoneChanged = { [weak self] identifier in
             self?.model.systemMonitor.setComparisonTimeZoneID(identifier)
         }
+        monitorPreferencesView.onDashboardStyleChanged = { [weak self] style in
+            self?.model.systemMonitor.setDashboardStyle(style)
+        }
+        monitorPreferencesView.onStatusBarIconChanged = { [weak self] iconStyle in
+            self?.model.systemMonitor.setStatusBarIconStyle(iconStyle)
+        }
+        monitorPreferencesView.onElectricityModeChanged = { [weak self] mode in
+            self?.model.systemMonitor.setElectricityBillingMode(mode)
+        }
+        monitorPreferencesView.onElectricityBaseRateChanged = { [weak self] rate in
+            self?.model.systemMonitor.setElectricityBaseRate(rate)
+        }
+        monitorPreferencesView.onResetMonthlyEnergy = { [weak self] in
+            guard let self else { return }
+            self.model.systemMonitor.resetCurrentMonthEnergy()
+            self.model.reportStatus("已清空本月累计用电量与电费统计。")
+        }
         monitorPreferencesView.onApplyRecommendedPreset = { [weak self] in
             self?.model.systemMonitor.applyRecommendedPreset()
         }
@@ -6290,23 +6456,23 @@ private final class SettingsController: NSObject, NSSearchFieldDelegate, NSWindo
         return monitorPreferencesView
     }
 
-    func refreshSystemMonitor() {
+    func refreshSystemMonitor(forceDashboard: Bool = false, forcePreferences: Bool = false) {
         let monitor = model.systemMonitor
-        monitorPreferencesView.refresh(monitor: monitor)
+        if forcePreferences || preferencesPanel?.sheetParent != nil {
+            monitorPreferencesView.refresh(monitor: monitor)
+        }
         let hideCard = !monitor.isEnabled
         if monitorDashboardView.isHidden != hideCard {
             monitorDashboardView.isHidden = hideCard
             window.recalculateKeyViewLoop()
         }
-        if !hideCard {
+        if !hideCard && (forceDashboard || (window.isVisible && !window.isMiniaturized)) {
             monitorDashboardView.refresh(monitor: monitor)
         }
     }
 
     @objc private func openFanSettings() {
-        openMacsFanControl(anchorWindow: window.attachedSheet ?? window) { [weak self] message, tone in
-            self?.model.reportStatus(message, tone: tone)
-        }
+        onOpenFanControl?(window.attachedSheet ?? window)
     }
 
     private func buildPreferencesPanel(views: [NSView]) {
@@ -6398,7 +6564,10 @@ private final class SettingsController: NSObject, NSSearchFieldDelegate, NSWindo
     }
 
     func windowDidDeminiaturize(_ notification: Notification) {
-        if notification.object as? NSWindow === window { model.systemMonitor.setWindowVisible(true) }
+        if notification.object as? NSWindow === window {
+            refreshSystemMonitor(forceDashboard: true)
+            model.systemMonitor.setWindowVisible(true)
+        }
     }
 
     private func focusSearch() {
@@ -7431,6 +7600,32 @@ private final class SettingsController: NSObject, NSSearchFieldDelegate, NSWindo
                         failures.append("\(tag) first row starts outside viewport at \(Int(size.width)): \(rowRect), viewport \(listScroll.contentView.bounds)")
                     }
                 }
+                if !monitorDashboardView.isHidden {
+                    let shortTitles: Set<String> = Set(SystemMonitorModule.allCases.map(\.shortTitle))
+                    func inspectDashboardDescendants(_ view: NSView) {
+                        guard !view.isHidden else { return }
+                        if let button = view as? NSButton {
+                            let intrinsic = button.intrinsicContentSize
+                            let rect = button.convert(button.bounds, to: monitorDashboardView)
+                            if intrinsic.width > 0 && rect.width + 1.5 < intrinsic.width {
+                                failures.append("\(tag) dashboard button '\(button.title)' clipped at \(Int(size.width)): \(rect.width) < \(intrinsic.width)")
+                            }
+                            if !monitorDashboardView.bounds.insetBy(dx: -1.5, dy: -1.5).contains(rect) {
+                                failures.append("\(tag) dashboard button '\(button.title)' escaped dashboard at \(Int(size.width)): \(rect)")
+                            }
+                        } else if let label = view as? NSTextField, shortTitles.contains(label.stringValue) {
+                            let intrinsic = label.intrinsicContentSize
+                            let rect = label.convert(label.bounds, to: monitorDashboardView)
+                            if intrinsic.width > 0 && rect.width + 1.5 < intrinsic.width {
+                                failures.append("\(tag) dashboard title '\(label.stringValue)' clipped at \(Int(size.width)): \(rect.width) < \(intrinsic.width)")
+                            }
+                        }
+                        for child in view.subviews {
+                            inspectDashboardDescendants(child)
+                        }
+                    }
+                    inspectDashboardDescendants(monitorDashboardView)
+                }
             }
         }
 
@@ -7442,7 +7637,7 @@ private final class SettingsController: NSObject, NSSearchFieldDelegate, NSWindo
             memory: .init(usedBytes: 44_500_000_000, totalBytes: 64_000_000_000, compressedBytes: 3_800_000_000, wiredBytes: 6_200_000_000),
             storage: .init(usedBytes: 454_000_000_000, totalBytes: 995_000_000_000),
             network: .init(downloadBytesPerSecond: 2_516_582, uploadBytesPerSecond: 327_680, interfaceName: "en0"),
-            power: .init(systemWatts: 18.4, cpuWatts: 6.2, gpuWatts: 2.1, aneWatts: 0.3, adapterInputWatts: nil, adapterRatedWatts: 96, batteryPowerWatts: 38.2, todayWh: 42.5, sessionWh: 12.1, sourceKind: .systemTotal),
+            power: .init(systemWatts: 18.4, cpuWatts: 6.2, gpuWatts: 2.1, aneWatts: 0.3, adapterInputWatts: nil, adapterRatedWatts: 96, batteryPowerWatts: 38.2, todayWh: 1240.0, sessionWh: 210.0, monthWh: 18_450.0, estimatedMonthWh: 46_200.0, recordedDaysInMonth: 12, sourceKind: .systemTotal),
             fansAndSensors: .init(fans: .speeds([.init(actualRPM: 1333, minRPM: 1200, maxRPM: 5600), .init(actualRPM: 1332, minRPM: 1200, maxRPM: 5600)]), cpuTemperatureCelsius: 54),
             battery: .present(.init(percentage: 86, isCharging: true, isOnAC: true, minutesRemaining: 28, watts: 38.2, adapterRatedWatts: 96)),
             bluetooth: .connected(["AirPods Pro", "MX Master 3S"]),
@@ -7458,11 +7653,15 @@ private final class SettingsController: NSObject, NSSearchFieldDelegate, NSWindo
         )
 
         monitorDashboardView.isHidden = false
-        monitorDashboardView.applyPreviewData(modules: SystemMonitorModule.recommendedPreset, snapshot: previewSnapshot, history: previewHistory)
-        verifyAllSizes(tag: "monitor-recommended")
+        monitorDashboardView.applyPreviewData(modules: [], snapshot: previewSnapshot, history: SystemMonitorReadings.History(), style: .bento)
+        verifyAllSizes(tag: "monitor-empty")
+        for style in SystemMonitorDashboardStyle.allCases {
+            monitorDashboardView.applyPreviewData(modules: SystemMonitorModule.recommendedPreset, snapshot: previewSnapshot, history: previewHistory, style: style)
+            verifyAllSizes(tag: "monitor-\(style.rawValue)-recommended")
 
-        monitorDashboardView.applyPreviewData(modules: Set(SystemMonitorModule.allCases), snapshot: previewSnapshot, history: previewHistory)
-        verifyAllSizes(tag: "monitor-all")
+            monitorDashboardView.applyPreviewData(modules: Set(SystemMonitorModule.allCases), snapshot: previewSnapshot, history: previewHistory, style: style)
+            verifyAllSizes(tag: "monitor-\(style.rawValue)-all")
+        }
 
         monitorDashboardView.isHidden = true
         window.recalculateKeyViewLoop()
@@ -7494,16 +7693,19 @@ private final class SettingsController: NSObject, NSSearchFieldDelegate, NSWindo
                     else { failures.append("\(name) appearance produced no image") }
 
                     monitorDashboardView.isHidden = false
-                    monitorDashboardView.applyPreviewData(modules: Set(SystemMonitorModule.allCases), snapshot: previewSnapshot, history: previewHistory)
-                    root.layoutSubtreeIfNeeded()
-                    var monitorImageData: Data?
-                    window.effectiveAppearance.performAsCurrentDrawingAppearance {
-                        guard let bitmap = root.bitmapImageRepForCachingDisplay(in: root.bounds) else { return }
-                        root.cacheDisplay(in: root.bounds, to: bitmap)
-                        monitorImageData = bitmap.representation(using: .png, properties: [:])
+                    for style in SystemMonitorDashboardStyle.allCases {
+                        monitorDashboardView.applyPreviewData(modules: Set(SystemMonitorModule.allCases), snapshot: previewSnapshot, history: previewHistory, style: style)
+                        root.layoutSubtreeIfNeeded()
+                        var monitorImageData: Data?
+                        window.effectiveAppearance.performAsCurrentDrawingAppearance {
+                            guard let bitmap = root.bitmapImageRepForCachingDisplay(in: root.bounds) else { return }
+                            root.cacheDisplay(in: root.bounds, to: bitmap)
+                            monitorImageData = bitmap.representation(using: .png, properties: [:])
+                        }
+                        let filename = style == .bento ? "layout-monitor-\(name).png" : "layout-monitor-\(style.rawValue)-\(name).png"
+                        if let monitorImageData { try monitorImageData.write(to: directory.appendingPathComponent(filename)) }
+                        else { failures.append("\(name) \(style.rawValue) monitor appearance produced no image") }
                     }
-                    if let monitorImageData { try monitorImageData.write(to: directory.appendingPathComponent("layout-monitor-\(name).png")) }
-                    else { failures.append("\(name) monitor appearance produced no image") }
                     monitorDashboardView.isHidden = true
 
                     if let prefsPanel = preferencesPanel, let prefsRoot = prefsPanel.contentView {
@@ -7521,16 +7723,20 @@ private final class SettingsController: NSObject, NSSearchFieldDelegate, NSWindo
                     }
 
                     let hoverController = SystemMonitorHoverPanelController(statusItem: nil, monitor: model.systemMonitor)
-                    if let hoverData = hoverController.renderPreviewPNG(
-                        appearance: appearance,
-                        snapshot: previewSnapshot,
-                        history: previewHistory,
-                        enabledModules: Set(SystemMonitorModule.allCases),
-                        shortcutLabel: model.settingsShortcut.displayName
-                    ) {
-                        try hoverData.write(to: directory.appendingPathComponent("hover-hud-\(name).png"))
-                    } else {
-                        failures.append("\(name) hover HUD produced no image")
+                    for style in SystemMonitorDashboardStyle.allCases {
+                        if let hoverData = hoverController.renderPreviewPNG(
+                            appearance: appearance,
+                            snapshot: previewSnapshot,
+                            history: previewHistory,
+                            enabledModules: Set(SystemMonitorModule.allCases),
+                            shortcutLabel: model.settingsShortcut.displayName,
+                            style: style
+                        ) {
+                            let filename = style == .bento ? "hover-hud-\(name).png" : "hover-hud-\(style.rawValue)-\(name).png"
+                            try hoverData.write(to: directory.appendingPathComponent(filename))
+                        } else {
+                            failures.append("\(name) \(style.rawValue) hover HUD produced no image")
+                        }
                     }
                 }
             } catch { failures.append("appearance render failed: \(error)") }
@@ -7623,14 +7829,25 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
     private var statusMenuGeneration = 0
     private var syncFileBusy = false
     private let firstLaunchReward = FirstLaunchRewardController()
+    private var fanControlPanel: FanControlPanelController?
+    private var dashboardOnboarding: DashboardOnboardingController?
+    private var lastAppliedStatusBarIconStyle: StatusBarIconStyle?
 
-    override init() {
+    init(diagnosticPreview: Bool = false) {
         #if QUICKTOGGLE_PREVIEW
         model = QuickToggleModel(diagnosticMode: true, previewMode: true)
         #else
-        model = QuickToggleModel(diagnosticMode: false)
+        if diagnosticPreview {
+            model = QuickToggleModel(diagnosticMode: true, previewMode: true)
+        } else {
+            model = QuickToggleModel(diagnosticMode: false)
+        }
         #endif
         super.init()
+        FanControlCoordinator.shared.configureAtLaunch(hardwareWriteDisabled: model.previewMode)
+        FanControlCoordinator.shared.onStatusReport = { [weak self] message, isError in
+            self?.model.reportStatus(message, tone: isError ? .error : .info)
+        }
         model.onChange = { [weak self] in self?.refreshInterface() }
         model.systemMonitor.onChange = { [weak self] in self?.refreshSystemMonitor() }
         model.onSettingsHotKey = { [weak self] in
@@ -7657,12 +7874,19 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
             self?.model.checkForUpdateIfDue()
         }
         updateCheckTimer?.tolerance = 600
-        if model.previewMode || model.bindings.isEmpty || model.bindings.allSatisfy({ $0.shortcut == nil }) {
+        let shouldAutoOpenSettings = model.previewMode || model.bindings.isEmpty || model.bindings.allSatisfy({ $0.shortcut == nil })
+        if shouldAutoOpenSettings {
             DispatchQueue.main.async { [weak self] in self?.showSettings() }
         }
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
-            self.firstLaunchReward.presentIfNeeded(defaults: self.model.previewMode ? nil : .standard)
+            let defaults = self.onboardingDefaults()
+            let showedReward = self.firstLaunchReward.presentIfNeeded(defaults: defaults)
+            // Defer dashboard onboarding during silent background login startup so we never steal focus;
+            // show immediately only when the user actively opened the app (or when they first open Settings).
+            if !showedReward && (NSApp.isActive || shouldAutoOpenSettings) {
+                self.presentDashboardOnboardingIfNeeded(defaults: defaults)
+            }
         }
         DispatchQueue.main.async { [weak self] in self?.model.checkForUpdateIfDue() }
     }
@@ -7697,6 +7921,9 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
     func applicationDidHide(_ notification: Notification) { releaseSettings() }
     func applicationWillTerminate(_ notification: Notification) {
         updateCheckTimer?.invalidate()
+        fanControlPanel?.closePanel()
+        fanControlPanel = nil
+        dashboardOnboarding = nil
         hoverPanelController?.dismissImmediately()
         if let hoverPopoverObserver { NotificationCenter.default.removeObserver(hoverPopoverObserver) }
         model.systemMonitor.stopAllSampling()
@@ -7726,8 +7953,9 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
     private func installStatusItem() {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         if let button = item.button {
-            button.image = NSImage(systemSymbolName: "flame.fill", accessibilityDescription: "AiGoodChange")
-            button.image?.isTemplate = true
+            let iconStyle = model.systemMonitor.statusBarIconStyle
+            button.image = iconStyle.makeTemplateImage()
+            lastAppliedStatusBarIconStyle = iconStyle
             button.toolTip = "AiGoodChange"
             let overlay = StatusBarHoverOverlayView(frame: button.bounds)
             overlay.autoresizingMask = [.width, .height]
@@ -7748,9 +7976,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
             self?.settings?.openPreferencesSheet()
         }
         hoverController.onOpenFanSettings = { [weak self] in
-            openMacsFanControl(anchorWindow: self?.settings?.window) { message, tone in
-                self?.model.reportStatus(message, tone: tone)
-            }
+            self?.presentFanControl(anchorWindow: self?.settings?.window)
         }
         hoverPanelController = hoverController
         hoverOverlay?.onMouseEntered = { [weak hoverController] in hoverController?.handleStatusItemMouseEntered() }
@@ -7768,6 +7994,11 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         settings?.refreshSystemMonitor()
         hoverPanelController?.refresh()
         guard let item = statusItem, let button = item.button else { return }
+        let iconStyle = model.systemMonitor.statusBarIconStyle
+        if lastAppliedStatusBarIconStyle != iconStyle {
+            button.image = iconStyle.makeTemplateImage()
+            lastAppliedStatusBarIconStyle = iconStyle
+        }
         let title = model.systemMonitor.menuTitle
         guard button.title != title else { return }
         item.length = title.isEmpty ? NSStatusItem.squareLength : NSStatusItem.variableLength
@@ -7900,6 +8131,9 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
             let controller = SettingsController(model: model)
             settings = controller
             if let settingsPresentation { controller.restorePresentation(settingsPresentation) }
+            controller.onOpenFanControl = { [weak self] anchor in
+                self?.presentFanControl(anchorWindow: anchor)
+            }
             controller.onWindowClosed = { [weak self, weak controller] in
                 DispatchQueue.main.async { [weak self, weak controller] in
                     guard let self, let controller, self.settings === controller, !controller.isVisible else { return }
@@ -7908,6 +8142,9 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
             }
         }
         settings?.show(focusingSearch: focusingSearch)
+        if !model.previewMode && firstLaunchReward.window?.isVisible != true && dashboardOnboarding == nil {
+            presentDashboardOnboardingIfNeeded(defaults: onboardingDefaults())
+        }
     }
 
     private func releaseSettings() {
@@ -7986,11 +8223,76 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         }
 
         sub.addItem(.separator())
+        if monitor.isEnabled && monitor.enabledModules.contains(.power) {
+            let billing = monitor.energyBillingSummary
+            let monthText = SystemMonitorFormatter.formatMonthlyKWh(billing.monthWh)
+            let monthCost = SystemMonitorFormatter.formatCurrency(billing.monthCost)
+            let estText = SystemMonitorFormatter.formatMonthlyKWh(billing.estimatedMonthWh)
+            let estCost = SystemMonitorFormatter.formatCurrency(billing.estimatedMonthCost)
+            let billingItem = NSMenuItem(
+                title: "本月用电：\(monthText) (\(monthCost)) · 预计 \(estText) (\(estCost))",
+                action: nil,
+                keyEquivalent: ""
+            )
+            billingItem.isEnabled = false
+            sub.addItem(billingItem)
+            sub.addItem(.separator())
+        }
         addMenuItem("启用推荐五项（内存/储存/网络/功耗/风扇）", action: #selector(applyRecommendedSystemMonitorAction), to: sub)
-        addMenuItem("打开 Macs Fan Control…", action: #selector(openFanSettingsMenuAction), to: sub)
+        addMenuItem("内置风扇调速…", action: #selector(openFanSettingsMenuAction), to: sub)
+        addMenuItem("选择看板风格与图标…", action: #selector(openDashboardOnboardingMenuAction), to: sub)
         addMenuItem("系统监控设置…", action: #selector(openSystemMonitorPreferencesAction), to: sub)
         rootItem.submenu = sub
         return rootItem
+    }
+
+    private func onboardingDefaults() -> UserDefaults? {
+        model.previewMode ? nil : .standard
+    }
+
+    private func presentFanControl(anchorWindow: NSWindow?) {
+        if fanControlPanel == nil {
+            let panel = FanControlPanelController(coordinator: .shared)
+            panel.onClosed = { [weak self] in
+                DispatchQueue.main.async { self?.fanControlPanel = nil }
+            }
+            fanControlPanel = panel
+        }
+        fanControlPanel?.present(anchorWindow: anchorWindow)
+    }
+
+    private func presentDashboardOnboardingIfNeeded(defaults: UserDefaults?) {
+        guard let defaults, !defaults.bool(forKey: DashboardOnboardingController.shownKey) else { return }
+        guard firstLaunchReward.window?.isVisible != true else { return }
+        let guide = makeOnboardingController()
+        if !guide.presentIfNeeded(
+            defaults: defaults,
+            currentStyle: model.systemMonitor.dashboardStyle,
+            currentIcon: model.systemMonitor.statusBarIconStyle
+        ) {
+            dashboardOnboarding = nil
+        }
+    }
+
+    private func makeOnboardingController() -> DashboardOnboardingController {
+        if let existing = dashboardOnboarding { return existing }
+        let guide = DashboardOnboardingController()
+        guide.onSelectDashboardStyle = { [weak self] style in
+            self?.model.systemMonitor.setDashboardStyle(style)
+        }
+        guide.onSelectStatusBarIcon = { [weak self] iconStyle in
+            self?.model.systemMonitor.setStatusBarIconStyle(iconStyle)
+        }
+        guide.onComplete = { [weak self] openMain in
+            DispatchQueue.main.async { [weak self] in
+                self?.dashboardOnboarding = nil
+                if openMain {
+                    self?.showSettings()
+                }
+            }
+        }
+        dashboardOnboarding = guide
+        return guide
     }
 
     @objc private func toggleSystemMonitorMenuAction() {
@@ -8016,9 +8318,16 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
     }
 
     @objc private func openFanSettingsMenuAction() {
-        openMacsFanControl(anchorWindow: settings?.window) { [weak self] message, tone in
-            self?.model.reportStatus(message, tone: tone)
-        }
+        presentFanControl(anchorWindow: settings?.window)
+    }
+
+    @objc private func openDashboardOnboardingMenuAction() {
+        let guide = makeOnboardingController()
+        guide.present(
+            defaults: onboardingDefaults(),
+            currentStyle: model.systemMonitor.dashboardStyle,
+            currentIcon: model.systemMonitor.statusBarIconStyle
+        )
     }
 
     @objc private func openSystemMonitorPreferencesAction() {
@@ -8277,6 +8586,12 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         let workspace = NSWorkspace.shared.notificationCenter
         workspace.addObserver(
             self,
+            selector: #selector(handleSystemSleep),
+            name: NSWorkspace.willSleepNotification,
+            object: nil
+        )
+        workspace.addObserver(
+            self,
             selector: #selector(handleWorkspaceRecovery),
             name: NSWorkspace.didWakeNotification,
             object: nil
@@ -8301,7 +8616,12 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         )
     }
 
+    @objc private func handleSystemSleep() {
+        model.systemMonitor.handleSystemSleepOrWake()
+    }
+
     @objc private func handleWorkspaceRecovery() {
+        model.systemMonitor.handleSystemSleepOrWake()
         recoverHotKeysIfNeeded(force: true)
         model.checkForUpdateIfDue()
     }
@@ -10061,9 +10381,16 @@ private enum SelfTest {
 
     static func runIdleMeasure() {
         let model = QuickToggleModel(diagnosticMode: true)
+        let suite = "quicktoggle.idlemeasure.\(UUID().uuidString)"
+        let isolatedDefaults = UserDefaults(suiteName: suite)!
+        let bgMonitor = SystemMonitor(defaults: isolatedDefaults, persist: true)
+        defer {
+            bgMonitor.stopAllSampling()
+            isolatedDefaults.removePersistentDomain(forName: suite)
+        }
         let menu = NSMenu()
         menu.addItem(NSMenuItem(title: model.diagnosticSummary, action: nil, keyEquivalent: ""))
-        withExtendedLifetime((model, menu)) {
+        withExtendedLifetime((model, bgMonitor, menu)) {
             RunLoop.current.run(until: Date().addingTimeInterval(2))
             var previousCPU = processUsage.cpuSeconds
             var previousDate = Date()
@@ -10079,7 +10406,7 @@ private enum SelfTest {
                 previousCPU = usage.cpuSeconds
                 previousDate = now
             }
-            print(String(format: "空闲 CPU 平均值: %.2f%%", cpuTotal / 5))
+            print(String(format: "空闲 CPU 平均值: %.2f%%（含后台用电追踪）", cpuTotal / 5))
             print(String(format: "空闲 RSS 峰值平均: %.0f KB (%.1f MB)", rssTotal / 5, rssTotal / 5 / 1024))
         }
         model.close()
@@ -11593,6 +11920,7 @@ private enum SelfTest {
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
         let monitor = SystemMonitor(defaults: defaults, persist: true)
+        defer { monitor.stopAllSampling() }
         if !monitor.isEnabled || monitor.showsMenuValues || !monitor.showsHoverPopover
             || monitor.enabledModules != SystemMonitorModule.recommendedPreset || !monitor.enabledModules.contains(.network)
             || !monitor.menuTitle.isEmpty {
@@ -11692,9 +12020,20 @@ private enum SelfTest {
         if abs(tracker.todayWh - 0.1) > 0.001 || abs(tracker.sessionWh - 0.1) > 0.001 {
             failures.append("energy tracker trapezoidal integration failed: \(tracker.todayWh)")
         }
-        tracker.record(watts: 36.0, at: 3710.0) // dt=3600s clamped to 30s -> +0.30 Wh
+        // Sleep or disabled gap (3600s > maxContinuousGapSeconds) must NOT add phantom energy.
+        tracker.record(watts: 36.0, at: 3710.0)
+        if abs(tracker.todayWh - 0.1) > 0.001 {
+            failures.append("energy tracker added phantom energy across 1h gap: \(tracker.todayWh)")
+        }
+        // Explicit baseline clear followed by a short sample also must not integrate across the gap.
+        tracker.clearBaseline()
+        tracker.record(watts: 120.0, at: 3720.0)
+        if abs(tracker.todayWh - 0.1) > 0.001 {
+            failures.append("energy tracker integrated across cleared baseline: \(tracker.todayWh)")
+        }
+        tracker.record(watts: 120.0, at: 3729.0) // 120W * 9s / 3600 = +0.30 Wh -> 0.40 Wh
         if abs(tracker.todayWh - 0.4) > 0.001 {
-            failures.append("energy tracker sleep gap clamping failed: \(tracker.todayWh)")
+            failures.append("energy tracker post-clear integration failed: \(tracker.todayWh)")
         }
         tracker.resetSession()
         if tracker.sessionWh != 0 || abs(tracker.todayWh - 0.4) > 0.001 {
@@ -11705,9 +12044,381 @@ private enum SelfTest {
             failures.append("energy tracker persistence round-trip failed: \(reloadedTracker.todayWh)")
         }
         fakeDate = fakeDate.addingTimeInterval(86400)
-        tracker.record(watts: 20.0, at: 3720.0)
+        tracker.record(watts: 20.0, at: 3740.0)
         if tracker.todayWh != 0 {
             failures.append("energy tracker did not reset on calendar rollover: \(tracker.todayWh)")
+        }
+        if abs(tracker.monthWh - 0.4) > 0.001 || tracker.recordedDaysInMonth != 1 {
+            failures.append("energy tracker lost previous day in monthly total: monthWh=\(tracker.monthWh), days=\(tracker.recordedDaysInMonth)")
+        }
+        tracker.record(watts: 36.0, at: 3750.0) // avg 28W * 10s / 3600 = 0.07778 Wh
+        if tracker.monthWh <= 0.45 {
+            failures.append("energy tracker did not accumulate second day into monthWh: \(tracker.monthWh)")
+        }
+        let estMonthWh = tracker.estimatedMonthWh(currentWatts: 36.0)
+        if estMonthWh < tracker.monthWh {
+            failures.append("energy tracker estimatedMonthWh below monthWh: \(estMonthWh)")
+        }
+
+        // Midnight rollover continuity + midnight 15s interval splitting (zero collapse, zero lost energy).
+        let midSuite = "quicktoggle.selftest.energy.midnight.\(UUID().uuidString)"
+        let midDefaults = UserDefaults(suiteName: midSuite)!
+        defer { midDefaults.removePersistentDomain(forName: midSuite) }
+        var midDate = Calendar.current.date(from: DateComponents(year: 2026, month: 12, day: 13, hour: 23, minute: 0, second: 0))!
+        let midTracker = DailyEnergyTracker(defaults: midDefaults, persist: false, dateProvider: { midDate })
+        var midTs = 5000.0
+        midTracker.record(watts: 60.0, at: midTs)
+        for _ in 0..<119 { // 59m30s at 30s intervals -> 23:59:30
+            midTs += 30.0
+            midDate = midDate.addingTimeInterval(30.0)
+            midTracker.record(watts: 60.0, at: midTs)
+        }
+        let estBeforeMid = midTracker.estimatedMonthWh(currentWatts: 60.0)
+        // Step 23:59:30 -> 23:59:50 -> 00:00:05 (15s span across midnight at 180W: 10s prev + 5s next).
+        midTs += 20.0
+        midDate = midDate.addingTimeInterval(20.0)
+        midTracker.record(watts: 60.0, at: midTs)
+        let beforeSplitMonthWh = midTracker.monthWh
+        midTs += 15.0
+        midDate = midDate.addingTimeInterval(15.0)
+        midTracker.record(watts: 180.0, at: midTs) // avg 120W * 15s / 3600 = 0.50 Wh (0.333 prev + 0.167 next)
+        let estAfterMid = midTracker.estimatedMonthWh(currentWatts: 60.0)
+        if abs(estAfterMid - estBeforeMid) / max(estBeforeMid, 1.0) > 0.03 {
+            failures.append("monthly projection collapsed at midnight: before=\(estBeforeMid), after=\(estAfterMid)")
+        }
+        if abs((midTracker.monthWh - beforeSplitMonthWh) - 0.50) > 0.01 || abs(midTracker.todayWh - (120.0 * 5.0 / 3600.0)) > 0.01 {
+            failures.append("midnight 15s interval split lost energy: deltaMonth=\(midTracker.monthWh - beforeSplitMonthWh), todayWh=\(midTracker.todayWh)")
+        }
+
+        // Legacy migration & monthly reset tests.
+        let legacySuite = "quicktoggle.selftest.energy.legacy.\(UUID().uuidString)"
+        let legacyDefaults = UserDefaults(suiteName: legacySuite)!
+        defer { legacyDefaults.removePersistentDomain(forName: legacySuite) }
+        let legacyDate = Date(timeIntervalSince1970: 1_765_600_000) // mid-month
+        let legacyDayComp = Calendar.current.dateComponents([.year, .month, .day], from: legacyDate)
+        let legacyDayStr = String(format: "%04d-%02d-%02d", legacyDayComp.year ?? 2025, legacyDayComp.month ?? 12, legacyDayComp.day ?? 13)
+        legacyDefaults.set(legacyDayStr, forKey: "quickToggle.systemMonitor.energyDate")
+        legacyDefaults.set(1350.0, forKey: "quickToggle.systemMonitor.energyTodayWh")
+        let migratedTracker = DailyEnergyTracker(defaults: legacyDefaults, persist: true, dateProvider: { legacyDate })
+        if abs(migratedTracker.todayWh - 1350.0) > 0.01 || abs(migratedTracker.monthWh - 1350.0) > 0.01 {
+            failures.append("energy tracker failed to migrate legacy todayWh: today=\(migratedTracker.todayWh), month=\(migratedTracker.monthWh)")
+        }
+        migratedTracker.resetCurrentMonth()
+        if migratedTracker.todayWh != 0 || migratedTracker.monthWh != 0 || migratedTracker.recordedDaysInMonth != 0 {
+            failures.append("energy tracker resetCurrentMonth did not clear totals")
+        }
+
+        // Residential electricity billing tests (3-tier progressive + flat rate).
+        let tieredPlan = SystemMonitorReadings.ElectricityBillingPlan(mode: .residentialTiered, baseRatePerKWh: 0.55)
+        if abs(tieredPlan.cost(forKWh: 100.0) - 55.0) > 0.001 {
+            failures.append("residential tier 1 billing mismatch: \(tieredPlan.cost(forKWh: 100.0))")
+        }
+        // 220 * 0.55 + 80 * 0.60 = 121 + 48 = 169
+        if abs(tieredPlan.cost(forKWh: 300.0) - 169.0) > 0.001 {
+            failures.append("residential tier 2 billing mismatch: \(tieredPlan.cost(forKWh: 300.0))")
+        }
+        // 220 * 0.55 + 180 * 0.60 + 50 * 0.85 = 121 + 108 + 42.5 = 271.5
+        if abs(tieredPlan.cost(forKWh: 450.0) - 271.5) > 0.001 {
+            failures.append("residential tier 3 billing mismatch: \(tieredPlan.cost(forKWh: 450.0))")
+        }
+        let flatPlan = SystemMonitorReadings.ElectricityBillingPlan(mode: .flatRate, baseRatePerKWh: 0.60)
+        if abs(flatPlan.cost(forKWh: 100.0) - 60.0) > 0.001 {
+            failures.append("flat rate billing mismatch: \(flatPlan.cost(forKWh: 100.0))")
+        }
+        monitor.setElectricityBillingMode(.flatRate)
+        monitor.setElectricityBaseRate(0.62)
+        if monitor.electricityBillingPlan.mode != .flatRate || abs(monitor.electricityBillingPlan.baseRatePerKWh - 0.62) > 0.001 {
+            failures.append("system monitor did not update electricity billing plan")
+        }
+
+        // Dashboard style (default Scheme A / Bento) & status bar icon choices.
+        if monitor.dashboardStyle != .bento || monitor.statusBarIconStyle != .pulseRing {
+            failures.append("system monitor default style/icon mismatch: \(monitor.dashboardStyle) / \(monitor.statusBarIconStyle)")
+        }
+        monitor.setDashboardStyle(.precision)
+        monitor.setStatusBarIconStyle(.prismSwitch)
+        let reloadedMonitor = SystemMonitor(defaults: defaults, persist: true)
+        defer { reloadedMonitor.stopAllSampling() }
+        if reloadedMonitor.dashboardStyle != .precision || reloadedMonitor.statusBarIconStyle != .prismSwitch {
+            failures.append("dashboard style or status bar icon did not persist")
+        }
+        if !reloadedMonitor.isBackgroundPowerTrackingActive {
+            failures.append("background power tracking did not start automatically on persistent monitor init")
+        }
+        for iconStyle in StatusBarIconStyle.allCases {
+            let img = iconStyle.makeTemplateImage()
+            if !img.isTemplate || img.size.width <= 0 || img.size.height <= 0 {
+                failures.append("invalid status bar template image for \(iconStyle.rawValue)")
+            }
+        }
+
+        // Smooth monthly projection continuity across 6-hour mark (no discontinuity).
+        let continuitySuite = "quicktoggle.selftest.energy.continuity.\(UUID().uuidString)"
+        let continuityDefaults = UserDefaults(suiteName: continuitySuite)!
+        defer { continuityDefaults.removePersistentDomain(forName: continuitySuite) }
+        var noonDate = Calendar.current.date(from: DateComponents(year: 2026, month: 12, day: 14, hour: 12, minute: 0, second: 0))!
+        let contTracker = DailyEnergyTracker(defaults: continuityDefaults, persist: false, dateProvider: { noonDate })
+        var ts = 1000.0
+        contTracker.record(watts: 60.0, at: ts)
+        // Step 5h59m30s in 30s ticks (719 ticks).
+        for _ in 0..<719 {
+            ts += 30.0
+            noonDate = noonDate.addingTimeInterval(30.0)
+            contTracker.record(watts: 60.0, at: ts)
+        }
+        let estBefore6h = contTracker.estimatedMonthWh(currentWatts: 60.0)
+        // Two more 30s ticks cross the 6h mark.
+        for _ in 0..<2 {
+            ts += 30.0
+            noonDate = noonDate.addingTimeInterval(30.0)
+            contTracker.record(watts: 60.0, at: ts)
+        }
+        let estAfter6h = contTracker.estimatedMonthWh(currentWatts: 60.0)
+        if abs(estAfter6h - estBefore6h) > 10.0 {
+            failures.append("monthly projection had discontinuity across 6h mark: before=\(estBefore6h), after=\(estAfter6h)")
+        }
+
+        // Unit price precision consistency (3 decimals preserved, 2 decimals kept concise).
+        let precisePlan = SystemMonitorReadings.ElectricityBillingPlan(mode: .flatRate, baseRatePerKWh: 0.547)
+        if SystemMonitorFormatter.formatUnitPrice(precisePlan.baseRatePerKWh) != "0.547"
+            || !precisePlan.shortDescription.contains("0.547")
+            || SystemMonitorFormatter.formatUnitPrice(0.55) != "0.55" {
+            failures.append("unit price formatting lost precision: \(precisePlan.shortDescription)")
+        }
+
+        // AppleSMCSession transient failure recovery & wake invalidation tests.
+        var fakeMono: TimeInterval = 100.0
+        var openAttempts = 0
+        var shouldOpenSucceed = false
+        var keyInfoFailOnce = true
+        let mockSMCSession = AppleSMCSession(
+            openHandler: {
+                openAttempts += 1
+                return shouldOpenSucceed ? io_connect_t(42) : nil
+            },
+            closeHandler: { _ in },
+            callHandler: { _, packet in
+                if packet.commandCode == AppleSMCSession.ReadCommand.keyInfo.rawValue {
+                    if keyInfoFailOnce {
+                        keyInfoFailOnce = false
+                        return .transportFailure
+                    }
+                    return .success(AppleSMCSession.Packet.makeMockResponse(dataType: AppleSMCFanController.typeFLT, dataSize: 4))
+                }
+                let bits = Float(28.5).bitPattern.littleEndian
+                let payload = withUnsafeBytes(of: bits) { Array($0) }
+                return .success(AppleSMCSession.Packet.makeMockResponse(dataType: AppleSMCFanController.typeFLT, dataSize: 4, payload: payload))
+            },
+            monotonicNowProvider: { fakeMono }
+        )
+        if mockSMCSession.readPrimaryPowerWatts() != nil || openAttempts != 1 {
+            failures.append("SMC session should fail cleanly on first open attempt")
+        }
+        shouldOpenSucceed = true
+        fakeMono += 5.0 // Past 2s initial backoff
+        if mockSMCSession.readPrimaryPowerWatts() != nil { // First keyInfo triggers transportFailure -> must NOT cache .missing
+            failures.append("SMC session unexpectedly succeeded on simulated transport failure")
+        }
+        mockSMCSession.invalidateForWake()
+        if let recoveredWatts = mockSMCSession.readPrimaryPowerWatts(), abs(recoveredWatts - 28.5) > 0.1 {
+            failures.append("SMC session read wrong recovered watts: \(recoveredWatts)")
+        } else if mockSMCSession.readPrimaryPowerWatts() == nil {
+            failures.append("SMC session failed to recover after transient open/transport failure")
+        }
+
+        // Built-in fan control CLI parsing, integrity script & simulated SMC safety checks.
+        if FanControlCommand.parseCLIArguments(["--smc-set-fan", "auto"]) != .setAutomatic {
+            failures.append("fan control CLI failed to parse auto")
+        }
+        if FanControlCommand.parseCLIArguments(["--smc-set-fan", "set", "0:2200", "1:2400"]) != .setManualTargets([(0, 2200), (1, 2400)]) {
+            failures.append("fan control CLI failed to parse valid set targets")
+        }
+        let malformedFanArgs: [[String]] = [
+            ["--smc-set-fan", "set", "0:99999"],
+            ["--smc-set-fan", "set", "bad"],
+            ["--smc-set-fan", "set", "0:2200", "-1:2400"],
+            ["--smc-set-fan", "set", "0::2200"],
+            ["--smc-set-fan", "set", "0:2200", "0:2500"],
+            ["--smc-set-fan", "set", "0:2200", "--self-test"],
+            ["--smc-set-fan", "auto", "bad"],
+            ["--extra", "--smc-set-fan", "auto"]
+        ]
+        for badArgs in malformedFanArgs {
+            if FanControlCommand.parseCLIArguments(badArgs) != nil {
+                failures.append("fan control CLI accepted malformed args: \(badArgs)")
+            }
+        }
+        let mockFan = FanHardwareInfo(index: 0, name: "风扇 1", actualRPM: 1330, minRPM: 1100, maxRPM: 3500, targetRPM: 1330, mode: .automatic, supportsManualControl: true)
+        if let range = mockFan.safeRange, let quietRPM = mockFan.rpm(for: .quiet), !range.contains(quietRPM) {
+            failures.append("fan preset RPM outside safe range")
+        }
+        let narrowFan = FanHardwareInfo(index: 0, name: "风扇 1", actualRPM: 1820, minRPM: 1800, maxRPM: 1850, targetRPM: 1820, mode: .automatic, supportsManualControl: true)
+        if narrowFan.safeRange != 1800...1850 || (narrowFan.rpm(for: .turbo) ?? 9999) > 1850 {
+            failures.append("narrow fan range was fabricated above hardware max: \(String(describing: narrowFan.safeRange))")
+        }
+        let disjointSnap = FanHardwareSnapshot(
+            state: .fans([
+                FanHardwareInfo(index: 0, name: "风扇 1", actualRPM: 1500, minRPM: 1000, maxRPM: 2000, targetRPM: 1500, mode: .automatic, supportsManualControl: true),
+                FanHardwareInfo(index: 1, name: "风扇 2", actualRPM: 2800, minRPM: 2500, maxRPM: 3500, targetRPM: 2800, mode: .automatic, supportsManualControl: true)
+            ]),
+            cpuTemperatureCelsius: 50
+        )
+        if disjointSnap.synchronizedRange != nil {
+            failures.append("disjoint fan hardware ranges fabricated an intersection")
+        }
+        if AppleSMCFanController.shellQuoted("/tmp/a'b") != "'/tmp/a'\\''b'" {
+            failures.append("fan control shell quoting mismatch")
+        }
+        let fakeIdentity = PinnedExecutableIdentity(
+            resolvedPath: "/Applications/AiGoodChange.app/Contents/MacOS/QuickToggle",
+            byteSize: 2_100_000,
+            sha256Hex: String(repeating: "a", count: 64)
+        )
+        if let privCmd = AppleSMCFanController.buildPrivilegedShellCommand(identity: fakeIdentity, command: .setAutomatic) {
+            if !privCmd.contains("mktemp -d /private/var/tmp/aigoodchange-smc") || !privCmd.contains("shasum -a 256") || !privCmd.contains("chmod 0700") {
+                failures.append("privileged shell script missing staging or SHA-256 verification")
+            }
+        } else {
+            failures.append("failed to build privileged shell command")
+        }
+
+        // Simulated SMC transport adversarial tests (NaN float, lowercase F0md, rollback on fan 1 failure, Intel FS! mask).
+        final class MockFanTransport: SMCFanTransport {
+            var descriptors: [String: SMCKeyDescriptor] = [:]
+            var values: [String: [UInt8]] = [:]
+            var failWriteKeys: Set<String> = []
+            var silentRejectKeys: Set<String> = []
+            func setFloat(_ key: String, _ v: Float) {
+                descriptors[key] = SMCKeyDescriptor(type: AppleSMCFanController.typeFLT, size: 4)
+                let bits = v.bitPattern.littleEndian
+                values[key] = withUnsafeBytes(of: bits) { Array($0) }
+            }
+            func setUI8(_ key: String, _ v: UInt8) {
+                descriptors[key] = SMCKeyDescriptor(type: AppleSMCFanController.typeUI8, size: 1)
+                values[key] = [v]
+            }
+            func setUI16(_ key: String, _ v: UInt16) {
+                descriptors[key] = SMCKeyDescriptor(type: AppleSMCFanController.typeUI16, size: 2)
+                values[key] = [UInt8((v >> 8) & 0xFF), UInt8(v & 0xFF)]
+            }
+            func setFPE2(_ key: String, _ rpm: Double) {
+                descriptors[key] = SMCKeyDescriptor(type: AppleSMCFanController.typeFPE2, size: 2)
+                let raw = UInt16((rpm * 4.0).rounded())
+                values[key] = [UInt8((raw >> 8) & 0xFF), UInt8(raw & 0xFF)]
+            }
+            func readKeyInfo(_ key: String) -> SMCKeyDescriptor? { descriptors[key] }
+            func readRawBytes(_ key: String, size: UInt32) -> [UInt8]? {
+                guard let v = values[key], v.count == Int(size) else { return nil }
+                return v
+            }
+            func writeRawBytes(_ key: String, payload: [UInt8]) -> Bool {
+                if failWriteKeys.contains(key) { return false }
+                if silentRejectKeys.contains(key) { return true }
+                values[key] = payload
+                return true
+            }
+        }
+
+        // 1) NaN float safety
+        let nanBytes = withUnsafeBytes(of: Float.nan.bitPattern.littleEndian) { Array($0) }
+        if AppleSMCFanController.decodeSMCNumber(type: AppleSMCFanController.typeFLT, size: 4, bytes: nanBytes) != nil {
+            failures.append("SMC decoder accepted NaN float")
+        }
+        // 2) Lowercase F0md support + partial write failure rollback across fans
+        let asMock = MockFanTransport()
+        asMock.setUI8("FNum", 2)
+        for i in 0..<2 {
+            asMock.setFloat("F\(i)Ac", 1300)
+            asMock.setFloat("F\(i)Mn", 1100)
+            asMock.setFloat("F\(i)Mx", 3500)
+            asMock.setFloat("F\(i)Tg", 1300)
+            asMock.setUI8("F\(i)md", 0)
+        }
+        asMock.failWriteKeys = ["F1Tg"]
+        let partialRes = AppleSMCFanController.executePrivilegedCLI(.setManualTargets([(0, 2200), (1, 2400)]), transport: asMock)
+        if partialRes.success || asMock.values["F0md"] != [0] || (asMock.readDouble("F0Tg") ?? 0) > 1350 {
+            failures.append("partial multi-fan failure did not roll back fan 0 state: \(partialRes)")
+        }
+        // 3) Silent hardware rejection caught by read-back verification and rolled back
+        asMock.failWriteKeys = []
+        asMock.silentRejectKeys = ["F0Tg"]
+        let silentRes = AppleSMCFanController.executePrivilegedCLI(.setManualTargets([(0, 2200)]), transport: asMock)
+        if silentRes.success || asMock.values["F0md"] != [0] {
+            failures.append("silent write rejection was not detected and rolled back")
+        }
+        // 4) Intel FS! mask preserves unrelated bits & rejects missing FS!
+        let intelMock = MockFanTransport()
+        intelMock.setUI8("FNum", 2)
+        for i in 0..<2 {
+            intelMock.setFPE2("F\(i)Ac", 1500)
+            intelMock.setFPE2("F\(i)Mn", 1200)
+            intelMock.setFPE2("F\(i)Mx", 4200)
+            intelMock.setFPE2("F\(i)Tg", 1500)
+        }
+        intelMock.setUI16("FS! ", 0x0102) // bit 1 forced + upper bit 8 set
+        let intelSetRes = AppleSMCFanController.executePrivilegedCLI(.setManualTargets([(0, 2200)]), transport: intelMock)
+        if !intelSetRes.success || intelMock.readRawUInt16("FS! ") != 0x0103 {
+            failures.append("Intel FS! mask corrupted unrelated bits on manual set: \(String(describing: intelMock.readRawUInt16("FS! ")))")
+        }
+        let intelAutoRes = AppleSMCFanController.executePrivilegedCLI(.setAutomatic, transport: intelMock)
+        if !intelAutoRes.success || intelMock.readRawUInt16("FS! ") != 0x0100 {
+            failures.append("Intel FS! mask failed to preserve unrelated upper bits on auto restore: \(String(describing: intelMock.readRawUInt16("FS! ")))")
+        }
+
+        // UI dirty-checking (LED segment boundary + missing power clearing + onboarding '保持默认').
+        _ = NSApplication.shared
+        let ledWindow = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 200, height: 20), styleMask: [], backing: .buffered, defer: false)
+        let ledMeter = TokenMonitorSegmentedLEDMeter(segments: 18)
+        ledMeter.frame = NSRect(x: 0, y: 0, width: 180, height: 8)
+        ledWindow.contentView?.addSubview(ledMeter)
+        ledMeter.fraction = 0.249
+        ledMeter.displayIfNeeded()
+        ledMeter.needsDisplay = false
+        ledMeter.fraction = 0.251 // 4 -> 5 segments
+        if !ledMeter.needsDisplay {
+            failures.append("LED meter missed 4->5 segment boundary transition")
+        }
+
+        // Verify StyledMonitorBoardView clears stale power values when snapshot becomes nil across all 3 styles.
+        let powerFixture = SystemMonitorReadings.Snapshot(
+            cpu: nil, gpu: nil, memory: nil, storage: nil, network: nil,
+            power: .init(systemWatts: 18.4, cpuWatts: nil, gpuWatts: nil, aneWatts: nil, adapterInputWatts: nil, adapterRatedWatts: nil, batteryPowerWatts: nil, todayWh: 1240, sessionWh: 200, monthWh: 18450, estimatedMonthWh: 46200, recordedDaysInMonth: 12, sourceKind: .systemTotal),
+            fansAndSensors: nil, battery: nil, bluetooth: nil, timeZones: nil
+        )
+        let powerHist = SystemMonitorReadings.History(powerWatts: [12.0, 18.4])
+        func allLabelTexts(in root: NSView) -> [String] {
+            var texts: [String] = []
+            if let lbl = root as? NSTextField { texts.append(lbl.stringValue) }
+            for child in root.subviews { texts.append(contentsOf: allLabelTexts(in: child)) }
+            return texts
+        }
+        for style in SystemMonitorDashboardStyle.allCases {
+            for pres in [StyledMonitorBoardView.Presentation.dashboard, .hoverHUD] {
+                let board = StyledMonitorBoardView(presentation: pres)
+                board.update(style: style, modules: [.power], snapshot: powerFixture, history: powerHist)
+                board.update(style: style, modules: [.power], snapshot: nil, history: SystemMonitorReadings.History())
+                let texts = allLabelTexts(in: board)
+                if texts.contains(where: { $0.contains("18.4") || $0.contains("25.4") || $0.contains("46.2") }) {
+                    failures.append("stale power reading survived nil snapshot in \(style.rawValue)/\(pres): \(texts)")
+                }
+            }
+        }
+
+        let onboardingSuite = "quicktoggle.selftest.onboarding.\(UUID().uuidString)"
+        let onboardingDefaults = UserDefaults(suiteName: onboardingSuite)!
+        defer { onboardingDefaults.removePersistentDomain(forName: onboardingSuite) }
+        var appliedStyle: SystemMonitorDashboardStyle = .bento
+        var appliedIcon: StatusBarIconStyle = .pulseRing
+        let guide = DashboardOnboardingController()
+        guide.onSelectDashboardStyle = { appliedStyle = $0 }
+        guide.onSelectStatusBarIcon = { appliedIcon = $0 }
+        guide.present(defaults: onboardingDefaults, currentStyle: .bento, currentIcon: .pulseRing, activateWindow: false)
+        // Simulate choosing non-defaults, then clicking "保持默认".
+        appliedStyle = .rings
+        appliedIcon = .bolt
+        guide.keepDefaultsClicked()
+        if appliedStyle != .bento || appliedIcon != .pulseRing || !onboardingDefaults.bool(forKey: DashboardOnboardingController.shownKey) {
+            failures.append("onboarding keepDefaultsClicked did not restore defaults or mark shown")
         }
 
         let screen = NSRect(x: 0, y: 0, width: 1440, height: 875)
@@ -11837,7 +12548,22 @@ private enum SelfTest {
 @main
 private enum QuickToggleMain {
     static func main() {
-        let arguments = Set(CommandLine.arguments.dropFirst())
+        let rawArgs = Array(CommandLine.arguments.dropFirst())
+        let arguments = Set(rawArgs)
+        if arguments.contains("--smc-set-fan") {
+            guard let command = FanControlCommand.parseCLIArguments(rawArgs) else {
+                fputs("无效的风扇控制参数\n", stderr)
+                exit(2)
+            }
+            let result = AppleSMCFanController.executePrivilegedCLI(command)
+            if result.success {
+                print(result.message)
+                exit(0)
+            } else {
+                fputs("\(result.message)\n", stderr)
+                exit(1)
+            }
+        }
         if arguments.contains("--first-launch-reward-preview") {
             exit(SelfTest.runFirstLaunchRewardSmoke(preview: true) ? 0 : 1)
         }
@@ -11852,7 +12578,7 @@ private enum QuickToggleMain {
             _ = NSApplication.shared
             exit(SelfTest.runInterfaceSmoke() ? 0 : 1)
         }
-        if arguments.contains("--self-test") {
+        if arguments.contains("--self-test") || arguments.contains("--selftest") {
             exit(SelfTest.run() ? 0 : 1)
         }
         if arguments.contains("--smoke-test") {
@@ -11867,9 +12593,17 @@ private enum QuickToggleMain {
             SelfTest.runIdleMeasure()
             exit(0)
         }
+        let isDiagnosticPreview = arguments.contains("--diagnostic-preview")
+        let knownLongFlags: Set<String> = [
+            "--diagnostic-preview", "--snapshot-dir"
+        ]
+        for arg in rawArgs where arg.hasPrefix("--") && !knownLongFlags.contains(arg) {
+            fputs("未知命令行参数：\(arg)\n", stderr)
+            exit(2)
+        }
 
         let application = NSApplication.shared
-        let delegate = AppDelegate()
+        let delegate = AppDelegate(diagnosticPreview: isDiagnosticPreview)
         application.delegate = delegate
         withExtendedLifetime(delegate) { application.run() }
     }
